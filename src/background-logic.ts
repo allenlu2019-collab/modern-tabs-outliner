@@ -1,10 +1,12 @@
 import type { BaseNode } from "./types";
 import { putNodes, getAllNodes, putNode, commitOutlineChanges } from "./storage";
-import { positionalWeave, generateId } from "./utils";
+import { generateId } from "./utils";
+import { branchTabs, containingWindow, orderWindowTree } from "./tree-order";
 
 let outlinerWindowId: number | null = null;
 let backgroundWork: Promise<unknown> = Promise.resolve();
 const removedTabs = new Map<number, ClosedTab>();
+const detachedTabs = new Set<number>();
 
 function enqueueBackground(work: () => Promise<void>) {
   backgroundWork = backgroundWork.then(work).catch(error => console.error("[Outliner]", error));
@@ -15,6 +17,7 @@ type ClosedTab = { windowId: number; isWindowClosing: boolean };
 type ReconcileOptions = {
   preserveMissingOpenNodes?: boolean;
   confirmedClosedTabs?: ReadonlyMap<number, ClosedTab>;
+  detachedTabIds?: ReadonlySet<number>;
 };
 
 type OutlinerWindowMatch = {
@@ -104,28 +107,13 @@ export async function openOutlinerWindow() {
   }
 }
 
-function branchTabs(root: BaseNode, nodes: Map<string, BaseNode>): BaseNode[] {
-  const tabs: BaseNode[] = [];
-  const pending = [root.id];
-  const visited = new Set<string>();
-  while (pending.length) {
-    const id = pending.pop()!;
-    const node = nodes.get(id);
-    if (!node || visited.has(id)) continue;
-    visited.add(id);
-    if (node.type === "tab") tabs.push(node);
-    pending.push(...(node.childIds ?? []).slice().reverse());
-  }
-  return tabs;
-}
-
-async function closeAndSave(nodeId: string) {
+async function closeAndSave(nodeId: string, includeDescendants = false) {
   const outline = await getAllNodes();
   const nodes = new Map(outline.map(node => [node.id, node]));
   const root = nodes.get(nodeId);
   if (!root) return;
 
-  const tabs = (root.type === "tab" ? [root] : branchTabs(root, nodes))
+  const tabs = (root.type === "tab" && !includeDescendants ? [root] : branchTabs(root, nodes))
     .filter(node => node.status === "open" && node.browserTabId !== undefined);
   if (!tabs.length) return;
 
@@ -140,19 +128,6 @@ async function closeAndSave(nodeId: string) {
     await putNodes(failed);
     console.warn("[Outliner] Some tabs could not be closed.");
   }
-}
-
-function containingWindow(node: BaseNode, nodes: Map<string, BaseNode>) {
-  let parent = node;
-  const visited = new Set<string>();
-  while (parent.type !== "window") {
-    if (visited.has(parent.id)) return undefined;
-    visited.add(parent.id);
-    const next = parent.parentId ? nodes.get(parent.parentId) : undefined;
-    if (!next) return undefined;
-    parent = next;
-  }
-  return parent;
 }
 
 function attachRestoredTab(node: BaseNode, tab: chrome.tabs.Tab, windowId: number) {
@@ -238,6 +213,103 @@ async function restoreNode(nodeId: string) {
   }
 }
 
+async function moveOutlineNode(nodeId: string, targetId: string, draggingDown: boolean) {
+  if (nodeId === targetId) return;
+  const outline = await getAllNodes();
+  const expected = JSON.stringify(outline);
+  const nodes = new Map(outline.map(node => [node.id, node]));
+  const node = nodes.get(nodeId);
+  const target = nodes.get(targetId);
+  if (!node || !target || node.type === "workspace") return;
+
+  const into = target.type === "group" || (target.type === "window" && node.type !== "window");
+  const parent = nodes.get((into ? target.id : target.parentId) ?? "root");
+  if (!parent || (node.type === "window" && parent.id !== "root")
+      || (node.type === "group" && parent.type === "tab")
+      || (node.type === "tab" && parent.type === "workspace")) return;
+
+  const visited = new Set<string>();
+  for (let ancestor: BaseNode | undefined = parent; ancestor; ancestor = nodes.get(ancestor.parentId ?? "")) {
+    if (ancestor.id === node.id || visited.has(ancestor.id)) return;
+    visited.add(ancestor.id);
+  }
+
+  const oldParent = nodes.get(node.parentId ?? "");
+  if (oldParent) oldParent.childIds = oldParent.childIds.filter(id => id !== node.id);
+  const targetIndex = parent.childIds.indexOf(target.id);
+  const index = into ? 0 : targetIndex < 0 ? parent.childIds.length
+    : targetIndex + Number(oldParent === parent && draggingDown);
+  parent.childIds.splice(index, 0, node.id);
+  node.parentId = parent.id;
+  delete node.openerTabNodeId;
+  const updates = oldParent && oldParent !== parent ? [node, parent, oldParent] : [node, parent];
+  if (!await commitOutlineChanges(expected, updates, new Set())) {
+    throw new Error("The outline changed during the move. Try dragging the item again.");
+  }
+  broadcastUpdate();
+
+  if (node.type === "window") return;
+  const window = containingWindow(node, nodes);
+  if (window?.status !== "open" || window.browserWindowId === undefined) {
+    await closeAndSave(node.id, true);
+    return;
+  }
+  await moveBrowserBranch(node, window, nodes, window.browserWindowId);
+}
+
+async function moveBrowserBranch(
+  node: BaseNode,
+  window: BaseNode,
+  nodes: Map<string, BaseNode>,
+  windowId: number,
+) {
+  const moving = branchTabs(node, nodes).filter(tab => tab.status === "open" && tab.browserTabId !== undefined);
+  if (!moving.length) return;
+
+  const movingIds = new Set(moving.map(tab => tab.browserTabId));
+  const initial = await chrome.tabs.query({ windowId });
+  const present = new Set(initial.map(tab => tab.id));
+
+  // Moving the last tab lets Chrome close its source window after the transfer.
+  for (const tab of moving) {
+    if (present.has(tab.browserTabId)) continue;
+    const id = tab.browserTabId!;
+    const { pinned } = await chrome.tabs.get(id);
+    const transferred = await chrome.tabs.move(id, { windowId, index: -1 });
+    if (transferred.pinned !== pinned) {
+      await chrome.tabs.update(id, { pinned });
+    }
+  }
+
+  const physical = (await chrome.tabs.query({ windowId })).sort((a, b) => a.index - b.index);
+  const byId = new Map(physical.map(tab => [tab.id, tab]));
+  const desired = branchTabs(window, nodes).flatMap(tab => {
+    const live = byId.get(tab.browserTabId);
+    return tab.status === "open" && live ? [live] : [];
+  });
+
+  for (const pinned of [true, false]) {
+    const partition = desired.filter(tab => tab.pinned === pinned);
+    const branch = partition.filter(tab => movingIds.has(tab.id));
+    if (!branch.length) continue;
+    let anchor = partition[partition.indexOf(branch[branch.length - 1]) + 1];
+    // Work backward so each moved tab can be placed immediately before its successor.
+    for (const tab of branch.reverse()) {
+      const from = physical.indexOf(tab);
+      physical.splice(from, 1);
+      const index = anchor ? physical.indexOf(anchor)
+        : pinned ? physical.filter(other => other.pinned).length : physical.length;
+      if (from !== index) {
+        const moved = await chrome.tabs.move(tab.id!, { windowId, index });
+        physical.splice(moved.index, 0, tab);
+      } else {
+        physical.splice(index, 0, tab);
+      }
+      anchor = tab;
+    }
+  }
+}
+
 export async function handleMessage(msg: any) {
   if (msg.type === "CLOSE_AND_SAVE") {
     try {
@@ -256,9 +328,9 @@ export async function handleMessage(msg: any) {
     return;
   }
 
-  if (msg.type === "TAB_MOVED_UI") {
+  if (msg.type === "MOVE_OUTLINE_NODE") {
     try {
-      await chrome.tabs.move(msg.tabId, { windowId: msg.windowId, index: msg.index });
+      await moveOutlineNode(msg.nodeId, msg.targetId, msg.draggingDown === true);
     } finally {
       requestReconcile();
     }
@@ -289,14 +361,21 @@ export function initializeBackground() {
 
   chrome.tabs.onCreated.addListener(() => requestReconcile());
   chrome.tabs.onRemoved.addListener((tabId, info) => {
+    detachedTabs.delete(tabId);
     removedTabs.set(tabId, info);
     requestReconcile();
   });
   chrome.tabs.onUpdated.addListener(() => requestReconcile());
   chrome.tabs.onActivated.addListener(() => requestReconcile());
   chrome.tabs.onMoved.addListener(() => requestReconcile());
-  chrome.tabs.onAttached.addListener(() => requestReconcile());
-  chrome.tabs.onDetached.addListener(() => requestReconcile());
+  chrome.tabs.onAttached.addListener((tabId) => {
+    detachedTabs.delete(tabId);
+    requestReconcile();
+  });
+  chrome.tabs.onDetached.addListener((tabId) => {
+    detachedTabs.add(tabId);
+    requestReconcile();
+  });
   chrome.tabs.onReplaced.addListener(() => requestReconcile());
   chrome.windows.onCreated.addListener(() => requestReconcile());
   chrome.windows.onRemoved.addListener(() => requestReconcile());
@@ -422,7 +501,8 @@ export async function reconcileTabs(options: ReconcileOptions = {}) {
   // Absence alone does not mean the user closed a tab.
   for (const node of existingNodes) {
     if (node.status !== "open" || node.type !== "tab" || nodesToRemove.has(node.id)
-        || linkedTabs.has(node.id) || incompleteWindowIds.has(node.browserWindowId)) {
+        || linkedTabs.has(node.id) || incompleteWindowIds.has(node.browserWindowId)
+        || (node.browserTabId !== undefined && options.detachedTabIds?.has(node.browserTabId))) {
       continue;
     }
 
@@ -455,6 +535,7 @@ export async function reconcileTabs(options: ReconcileOptions = {}) {
 
   // Track which window IDs the reconciler knows about, to update root.childIds.
   const reconciledWindowIds: string[] = [];
+  const newTabIds = new Set<string>();
 
   for (const w of windows) {
     let winNode = winByBrowserId.get(w.id);
@@ -477,8 +558,8 @@ export async function reconcileTabs(options: ReconcileOptions = {}) {
       if (!winNode.childIds) winNode.childIds = [];
     }
     reconciledWindowIds.push(winNode.id);
-    
-    const tabsInThisWindow: string[] = [];
+    winByBrowserId.set(w.id, winNode);
+    nodeMap.set(winNode.id, winNode);
     
     for (const t of (w.tabs || [])) {
       let tabNode = tabByBrowserId.get(t.id);
@@ -501,6 +582,8 @@ export async function reconcileTabs(options: ReconcileOptions = {}) {
           active: t.active,
           pinned: t.pinned
         };
+        newTabIds.add(tabNode.id);
+        tabByBrowserId.set(t.id, tabNode);
       } else {
         tabNode.status = "open";
         
@@ -515,28 +598,31 @@ export async function reconcileTabs(options: ReconcileOptions = {}) {
         }
         tabNode.updatedAt = now;
         tabNode.active = t.active;
+        tabNode.pinned = t.pinned ?? tabNode.pinned;
         tabNode.browserWindowId = w.id;
 
-        // VIRTUAL PARENTING: Preserve a group parent if the tab was placed in one.
-        const parentNode = nodeMap.get(tabNode.parentId ?? '');
-        if (parentNode?.type !== 'group' && containingWindow(tabNode, nodeMap)?.id !== winNode.id) {
-          tabNode.parentId = winNode.id;
-        }
-      }
-      
-      // Only direct window children participate in the window's childIds order.
-      if (tabNode.parentId === winNode.id) {
-        tabsInThisWindow.push(tabNode.id);
       }
       nodesToSave.push(tabNode);
     }
-    
-    // Positional Weave: merge live tab order into the saved outliner order.
-    // Groups inside the window are preserved because they are not in tabsInThisWindow,
-    // so positionalWeave treats them as "saved" IDs and keeps them in place.
-    winNode.childIds = positionalWeave(winNode.childIds || [], tabsInThisWindow, nodesToRemove);
+
     nodesToSave.push(winNode);
 
+  }
+
+  // Resolve physical moves after all live tabs have their current window IDs.
+  for (const { tab, windowId } of liveTabs.values()) {
+    const node = tabByBrowserId.get(tab.id);
+    const window = winByBrowserId.get(windowId);
+    if (!node || !window || newTabIds.has(node.id)) continue;
+    const parent = nodeMap.get(node.parentId ?? "");
+    const parentWindow = parent && containingWindow(parent, nodeMap);
+    const keepParent = parent?.type === "tab" && parent.status === "open"
+      ? parent.browserWindowId === windowId
+      : parentWindow?.id === window.id || (parent?.type === "group" && !parentWindow);
+    if (!keepParent) {
+      node.parentId = window.id;
+      delete node.openerTabNodeId;
+    }
   }
 
   const reconciledWindowIdSet = new Set(reconciledWindowIds);
@@ -651,6 +737,15 @@ export async function reconcileTabs(options: ReconcileOptions = {}) {
     }
   });
 
+  for (const window of windows) {
+    const linked = winByBrowserId.get(window.id);
+    const node = linked && allWorkingNodes.get(linked.id);
+    if (!node) continue;
+    for (const changed of orderWindowTree(node, window.tabs ?? [], allWorkingNodes, tabByBrowserId, newTabIds)) {
+      uniqueNodesToSave.set(changed.id, changed);
+    }
+  }
+
   const changed = Array.from(uniqueNodesToSave.values()).filter(node => !nodesToRemove.has(node.id));
   if (changed.length || nodesToRemove.size) {
     const applied = await commitOutlineChanges(expectedOutline, changed, nodesToRemove);
@@ -674,7 +769,7 @@ function requestReconcile(options: ReconcileOptions = {}) {
     scheduledReconcileOptions = {};
     enqueueBackground(async () => {
       const confirmedClosedTabs = new Map(removedTabs);
-      const applied = await reconcileTabs({ ...nextOptions, confirmedClosedTabs });
+      const applied = await reconcileTabs({ ...nextOptions, confirmedClosedTabs, detachedTabIds: new Set(detachedTabs) });
       if (applied) {
         for (const [tabId, windowId] of confirmedClosedTabs) {
           if (removedTabs.get(tabId) === windowId) removedTabs.delete(tabId);

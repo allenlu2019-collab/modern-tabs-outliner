@@ -4,6 +4,21 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import type { BaseNode } from '../../src/types';
 
+const readOutline = (page: Page) => page.evaluate(async () => {
+  return new Promise<BaseNode[]>((resolve, reject) => {
+    const database = indexedDB.open('tab-session-manager', 2);
+    database.onerror = () => reject(database.error);
+    database.onsuccess = () => {
+      const db = database.result;
+      const transaction = db.transaction('nodes', 'readonly');
+      const nodes = transaction.objectStore('nodes').getAll();
+      nodes.onerror = () => reject(nodes.error);
+      nodes.onsuccess = () => resolve(nodes.result);
+      transaction.oncomplete = () => db.close();
+    };
+  });
+});
+
 test('compiled extension registers its service worker', async () => {
   const extensionPath = resolve('dist');
   const context = await chromium.launchPersistentContext('', {
@@ -43,21 +58,6 @@ test('keeps a named branch across restart and selectively restores one tab', asy
     return page;
   };
 
-  const readOutline = (page: Page) => page.evaluate(async () => {
-    return new Promise<BaseNode[]>((resolve, reject) => {
-      const database = indexedDB.open('tab-session-manager', 2);
-      database.onerror = () => reject(database.error);
-      database.onsuccess = () => {
-        const db = database.result;
-        const transaction = db.transaction('nodes', 'readonly');
-        const nodes = transaction.objectStore('nodes').getAll();
-        nodes.onerror = () => reject(nodes.error);
-        nodes.onsuccess = () => resolve(nodes.result);
-        transaction.oncomplete = () => db.close();
-      };
-    });
-  });
-
   let context: BrowserContext | undefined;
   try {
     context = await launch();
@@ -66,7 +66,10 @@ test('keeps a named branch across restart and selectively restores one tab', asy
       'data:text/html,' + encodeURIComponent('<title>Research source A</title>'),
       'data:text/html,' + encodeURIComponent('<title>Research source B</title>'),
     ];
-    await outliner.evaluate(async urls => { await chrome.windows.create({ url: urls }); }, urls);
+    await outliner.evaluate(async urls => {
+      const window = await chrome.windows.create({ url: urls[0] });
+      await chrome.tabs.create({ windowId: window.id, url: urls[1] });
+    }, urls);
 
     const originalTabs = () => readOutline(outliner).then(nodes =>
       urls.map(url => nodes.find(node => node.type === 'tab' && node.url === url)));
@@ -105,5 +108,62 @@ test('keeps a named branch across restart and selectively restores one tab', asy
     const resolved = await realpath(profile);
     if (dirname(resolved) !== await realpath(tmpdir())) throw new Error('Test profile escaped the temp directory');
     await rm(resolved, { recursive: true, force: true });
+  }
+});
+
+test('nests an opener child and moves a pinned last tab without closing it', async () => {
+  const extensionPath = resolve('dist');
+  const context = await chromium.launchPersistentContext('', {
+    channel: 'chromium',
+    headless: true,
+    args: [
+      `--disable-extensions-except=${extensionPath}`,
+      `--load-extension=${extensionPath}`,
+    ],
+  });
+
+  try {
+    const worker = context.serviceWorkers()[0] ?? await context.waitForEvent('serviceworker');
+    const outliner = await context.newPage();
+    await outliner.goto(worker.url().replace(/background\.js$/, 'index.html'));
+
+    const fixture = await outliner.evaluate(async () => {
+      const url = (title: string) => 'data:text/html,' + encodeURIComponent('<title>' + title + '</title>');
+      const source = await chrome.windows.create({ url: url('Pinned source') });
+      const target = await chrome.windows.create({ url: [url('Pinned target'), url('Opener')] });
+      const sourceTab = source.tabs![0].id!;
+      const targetPinned = target.tabs![0].id!;
+      const opener = target.tabs![1].id!;
+      await chrome.tabs.update(sourceTab, { pinned: true });
+      await chrome.tabs.update(targetPinned, { pinned: true });
+      const child = await chrome.tabs.create({
+        url: url('Opened child'), windowId: target.id, openerTabId: opener, index: 2, active: false,
+      });
+      return { sourceTab, targetPinned, opener, child: child.id!, targetWindow: target.id! };
+    });
+
+    await expect(outliner.getByText('Pinned source', { exact: true })).toBeVisible();
+    await expect(outliner.getByText('Opened child', { exact: true })).toBeVisible();
+    const openerBranch = outliner.getByText('Opener', { exact: true })
+      .locator('xpath=ancestor::div[contains(concat(" ",normalize-space(@class)," "), " tree-node ")][1]');
+    await expect(openerBranch.getByText('Opened child', { exact: true })).toBeVisible();
+
+    // Dispatch the same application message emitted by the drag handler, using stored IDs.
+    const nodes = await readOutline(outliner);
+    const source = nodes.find(node => node.browserTabId === fixture.sourceTab)!;
+    const target = nodes.find(node => node.type === 'window' && node.browserWindowId === fixture.targetWindow)!;
+    await outliner.evaluate(({ nodeId, targetId }) =>
+      chrome.runtime.sendMessage({ type: 'MOVE_OUTLINE_NODE', nodeId, targetId }),
+    { nodeId: source.id, targetId: target.id });
+
+    await expect.poll(() => outliner.evaluate(async fixture => {
+      const tabs = await chrome.tabs.query({ windowId: fixture.targetWindow });
+      return tabs.map(tab => [tab.id, tab.pinned]);
+    }, fixture)).toEqual([
+      [fixture.sourceTab, true], [fixture.targetPinned, true], [fixture.opener, false], [fixture.child, false],
+    ]);
+    await expect(openerBranch.getByText('Opened child', { exact: true })).toBeVisible();
+  } finally {
+    await context.close();
   }
 });

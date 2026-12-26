@@ -149,7 +149,7 @@ describe('App React Component System Integration', () => {
     expect((global as any).chrome.tabs.remove).toHaveBeenCalledWith(999);
   });
 
-  it('transitions open tab to saved and closes physical tab when dropped into a saved window', async () => {
+  it('asks the background worker to handle a drop into a saved window', async () => {
     mockNodes.push({
       id: 'win-saved',
       type: 'window',
@@ -185,17 +185,12 @@ describe('App React Component System Integration', () => {
       await triggerDragEnd(event);
     });
 
-    const storage = await import('../src/storage');
-    expect(storage.putNodes).toHaveBeenCalled();
-
-    const lastCallArgs = vi.mocked(storage.putNodes).mock.calls;
-    const persistedNodes = lastCallArgs[lastCallArgs.length - 1][0] as any[];
-    const updatedTab = persistedNodes.find(n => n.id === 'tab-1');
-    expect(updatedTab).toBeDefined();
-    expect(updatedTab.status).toBe('saved');
-    expect(updatedTab.browserTabId).toBeUndefined();
-    expect(updatedTab.browserWindowId).toBeUndefined();
-
-    expect((global as any).chrome.tabs.remove).toHaveBeenCalledWith(999);
+    expect(chrome.runtime.sendMessage).toHaveBeenCalledWith({
+      type: 'MOVE_OUTLINE_NODE',
+      nodeId: 'tab-1',
+      targetId: 'win-saved',
+      draggingDown: false,
+    });
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
   });
 });

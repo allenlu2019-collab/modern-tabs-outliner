@@ -16,6 +16,7 @@ vi.mock('../src/storage', () => ({
 describe('Background Restoration Logic', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(storage.commitOutlineChanges).mockResolvedValue(true);
   });
 
   it('restores all child tabs when a window restore message is received', async () => {
@@ -163,5 +164,30 @@ describe('Background Restoration Logic', () => {
     expect(storage.putNode).toHaveBeenCalledWith(expect.objectContaining({
       id: 'saved', parentId: 'window', browserTabId: 11, status: 'open',
     }));
+  });
+
+  it('moves a nested branch into a saved window and records close intent for all live descendants', async () => {
+    let nodes = [
+      { id: 'source', type: 'window', childIds: ['parent'], status: 'open', browserWindowId: 100 },
+      { id: 'parent', type: 'tab', parentId: 'source', childIds: ['child'], status: 'open', browserTabId: 10 },
+      { id: 'child', type: 'tab', parentId: 'parent', childIds: [], status: 'open', browserTabId: 11 },
+      { id: 'target', type: 'window', childIds: [], status: 'saved' },
+    ] as BaseNode[];
+    vi.mocked(storage.getAllNodes).mockImplementation(async () => structuredClone(nodes));
+    vi.mocked(storage.commitOutlineChanges).mockImplementation(async (_, updates) => {
+      nodes = nodes.map(node => updates.find(updated => updated.id === node.id) ?? node);
+      return true;
+    });
+
+    await handleMessage({ type: 'MOVE_OUTLINE_NODE', nodeId: 'parent', targetId: 'target' });
+
+    expect(nodes.find(node => node.id === 'target')?.childIds).toEqual(['parent']);
+    expect(nodes.find(node => node.id === 'parent')).toMatchObject({
+      parentId: 'target', childIds: ['child'], saveOnClose: true,
+    });
+    expect(nodes.find(node => node.id === 'child')).toMatchObject({ parentId: 'parent', saveOnClose: true });
+    expect(chrome.tabs.remove).toHaveBeenCalledWith(10);
+    expect(chrome.tabs.remove).toHaveBeenCalledWith(11);
+    expect(chrome.windows.remove).not.toHaveBeenCalled();
   });
 });

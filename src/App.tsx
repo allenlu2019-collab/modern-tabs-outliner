@@ -16,7 +16,7 @@ import {
 } from '@dnd-kit/sortable';
 import { useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
-import { getAllNodes, putNode, putNodes, renameNode, removeNode, removeSubtree, createSnapshot, getSnapshots, restoreSnapshot, deleteSnapshot, importNodes } from './storage';
+import { getAllNodes, putNode, putNodes, renameNode, removeSubtree, createSnapshot, getSnapshots, restoreSnapshot, deleteSnapshot, importNodes } from './storage';
 import type { BaseNode, TreeNode } from './types';
 import { generateId } from './utils';
 import { pushToGitHub, pullFromGitHub } from './githubService';
@@ -140,8 +140,8 @@ const NodeItem = ({ node, depth, isDragActive, forceExpand }: { node: TreeNode; 
       const getAllTabs = (id: string): BaseNode[] => {
         const n = nodeMap.get(id);
         if (!n) return [];
-        if (n.type === 'tab') return [n];
-        return (n.childIds || []).flatMap(cid => getAllTabs(cid));
+        const descendants = (n.childIds || []).flatMap(cid => getAllTabs(cid));
+        return n.type === 'tab' ? [n, ...descendants] : descendants;
       };
 
       const tabsToClose = getAllTabs(node.id).filter(t => t.status === 'open');
@@ -709,190 +709,18 @@ function App() {
     setActiveId(event.active.id as string);
   };
 
-  const handleDragEnd = async (event: DragEndEvent) => {
-    const { active, over } = event;
+  const handleDragEnd = async ({ active, over }: DragEndEvent) => {
     setActiveId(null);
-    if (!over || active.id === over.id) return;
+    if (!over || active.id === over.id || typeof chrome === 'undefined' || !chrome.runtime) return;
 
-    const activeIndex = (active.data.current as any)?.sortable?.index ?? -1;
-    const overIndex = (over.data.current as any)?.sortable?.index ?? -1;
-    const draggingDown = activeIndex !== -1 && overIndex !== -1 && activeIndex < overIndex;
-
-    try {
-      const nodes = await getAllNodes();
-      const nodeMap = new Map<string, BaseNode>(nodes.map(n => [n.id, { ...n, childIds: [...n.childIds] }]));
-      const activeNode = nodeMap.get(active.id as string);
-      const overNode = nodeMap.get(over.id as string);
-      if (!activeNode || !overNode) return;
-
-      const oldParentId = activeNode.parentId || 'root';
-      const oldParent = nodeMap.get(oldParentId);
-      const dropIntoContainer = 
-        overNode.type === 'group' || 
-        (overNode.type === 'window' && activeNode.type !== 'window');
-      const newParentId = dropIntoContainer ? overNode.id : (overNode.parentId || 'root');
-      const newParent = nodeMap.get(newParentId);
-      if (!newParent) return;
-
-      // Cycle & Hierarchy Constraints Check
-      const isDescendantOf = (childId: string, parentId: string, map: Map<string, BaseNode>): boolean => {
-        let curr = map.get(childId);
-        while (curr) {
-          if (curr.parentId === parentId) return true;
-          curr = curr.parentId ? map.get(curr.parentId) : undefined;
-        }
-        return false;
-      };
-
-      // 1. Cycle check: Cannot drop under itself or any of its descendants
-      if (newParentId === activeNode.id || isDescendantOf(newParentId, activeNode.id, nodeMap)) {
-        console.warn(`[DragDrop] Invalid move: cannot drop node inside itself or its descendants.`);
-        return;
-      }
-
-      // 2. Window constraint: Window nodes can only exist at root level
-      if (activeNode.type === 'window' && newParentId !== 'root') {
-        console.warn(`[DragDrop] Invalid move: Window nodes can only exist at root level.`);
-        return;
-      }
-
-      // 3. Tab constraint: Tab nodes can only be parented under windows or groups
-      if (activeNode.type === 'tab' && newParent.type !== 'window' && newParent.type !== 'group') {
-        console.warn(`[DragDrop] Invalid move: Tab nodes must be placed inside a window or a group.`);
-        return;
-      }
-
-      // 4. Group constraint: Group nodes cannot be placed inside tabs
-      if (activeNode.type === 'group' && newParent.type === 'tab') {
-        console.warn(`[DragDrop] Invalid move: Group nodes cannot be placed inside tabs.`);
-        return;
-      }
-
-      const isSameParent = oldParentId === newParentId;
-      let insertIndex = 0;
-
-      if (dropIntoContainer) {
-        if (oldParent) oldParent.childIds = oldParent.childIds.filter(id => id !== activeNode.id);
-        insertIndex = 0;
-      } else if (isSameParent) {
-        oldParent!.childIds = oldParent!.childIds.filter(id => id !== activeNode.id);
-        const overIdxAfter = newParent.childIds.indexOf(overNode.id);
-        insertIndex = draggingDown ? (overIdxAfter + 1) : overIdxAfter;
-      } else {
-        if (oldParent) oldParent.childIds = oldParent.childIds.filter(id => id !== activeNode.id);
-        const idx = newParent.childIds.indexOf(overNode.id);
-        insertIndex = idx < 0 ? newParent.childIds.length : idx;
-      }
-
-      newParent.childIds.splice(insertIndex, 0, activeNode.id);
-      activeNode.parentId = newParentId;
-
-      const toPersist: BaseNode[] = [activeNode, newParent];
-      if (oldParent && oldParent.id !== newParent.id) toPersist.push(oldParent);
-
-      // Auto-remove old window if it's now empty after cross-parent move
-      if (!isSameParent && oldParent?.type === 'window' && oldParent.childIds.length === 0) {
-        await removeNode(oldParent.id);
-        if (oldParent.status === 'open' && oldParent.browserWindowId && typeof chrome !== 'undefined') {
-          chrome.windows.remove(oldParent.browserWindowId).catch(() => {});
-        }
-      }
-
-      // --- Physical Chrome Tab Synchronization (Recursive) ---
-      const findEffectiveWindow = (startNode: BaseNode, map: Map<string, BaseNode>) => {
-        let curr: BaseNode | undefined = startNode;
-        while (curr) {
-          if (curr.type === 'window' && curr.status === 'open' && curr.browserWindowId) return { winId: curr.browserWindowId, rootId: curr.id };
-          curr = curr.parentId ? map.get(curr.parentId) : undefined;
-        }
-        return null;
-      };
-
-      const syncResult = findEffectiveWindow(newParent, nodeMap);
-
-      // Helper to find all open tabs in a branch
-      const getOpenTabsInBranch = (id: string): BaseNode[] => {
-        const n = nodeMap.get(id);
-        if (!n) return [];
-        if (n.type === 'tab') return n.status === 'open' ? [n] : [];
-        return (n.childIds || []).flatMap(cid => getOpenTabsInBranch(cid));
-      };
-
-      if (syncResult) {
-        const { winId: effectiveWindowId, rootId: rootAncestorId } = syncResult;
-        const branchTabs = getOpenTabsInBranch(activeNode.id);
-        
-        await putNodes(toPersist);
-
-        if (branchTabs.length > 0) {
-          // Calculate physical indices for each tab in the branch
-          // Strategy: re-run the tree traversal for each tab based on its NEW position in the root window
-          const windowNode = nodeMap.get(rootAncestorId);
-          if (windowNode) {
-            for (const movingTab of branchTabs) {
-              if (!movingTab.browserTabId) continue;
-              
-              let physicalIndex = 0;
-              let found = false;
-
-              const traverse = (id: string) => {
-                if (found) return;
-                if (id === movingTab.id) {
-                  found = true;
-                  return;
-                }
-                const n = nodeMap.get(id);
-                if (n?.type === 'tab' && n.status === 'open') physicalIndex++;
-                if (n?.childIds) {
-                  for (const cid of n.childIds) traverse(cid);
-                }
-              };
-
-              for (const cid of windowNode.childIds || []) traverse(cid);
-
-              if (found) {
-                console.log(`[Sync] Moving tab ${movingTab.browserTabId} to window ${effectiveWindowId} at index ${physicalIndex}`);
-                chrome.runtime.sendMessage({ 
-                  type: "TAB_MOVED_UI", 
-                  tabId: movingTab.browserTabId, 
-                  windowId: effectiveWindowId, 
-                  index: physicalIndex 
-                }).catch(() => {});
-              }
-            }
-          }
-        }
-      } else {
-        console.warn(`[Sync] Drop target is not under any physical window. Converting moved tabs to saved.`);
-        const branchTabs = getOpenTabsInBranch(activeNode.id);
-        const tabsToClose: number[] = [];
-        for (const tab of branchTabs) {
-          if (tab.browserTabId) {
-            tabsToClose.push(tab.browserTabId);
-          }
-          tab.status = 'saved';
-          tab.active = false;
-          delete tab.browserTabId;
-          delete tab.browserWindowId;
-          
-          if (!toPersist.some(p => p.id === tab.id)) {
-            toPersist.push(tab);
-          }
-        }
-
-        await putNodes(toPersist);
-
-        if (tabsToClose.length > 0 && typeof chrome !== 'undefined' && chrome.tabs) {
-          for (const tabId of tabsToClose) {
-            chrome.tabs.remove(tabId).catch(() => {});
-          }
-        }
-      }
-
-      window.dispatchEvent(new CustomEvent('REFRESH_TREE'));
-    } catch (e) {
-      console.error('DND error:', e);
-    }
+    const activeIndex = active.data.current?.sortable?.index;
+    const overIndex = over.data.current?.sortable?.index;
+    await chrome.runtime.sendMessage({
+      type: "MOVE_OUTLINE_NODE",
+      nodeId: active.id,
+      targetId: over.id,
+      draggingDown: typeof activeIndex === 'number' && typeof overIndex === 'number' && activeIndex < overIndex,
+    }).catch(console.error);
   };
 
   const activeTreeNode = useMemo(() => {

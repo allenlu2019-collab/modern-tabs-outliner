@@ -18,6 +18,17 @@ const root = (childIds: string[]): BaseNode => ({
   sortOrder: 0,
 });
 
+const windowNode = (id: string, browserWindowId: number, childIds: string[]): BaseNode => ({
+  ...root(childIds), id, parentId: 'root', type: 'window', status: 'open', browserWindowId,
+});
+
+const openTab = (id: string, browserTabId: number, parentId: string, childIds: string[] = []): BaseNode => ({
+  ...root(childIds), id, parentId, type: 'tab', status: 'open', browserTabId, browserWindowId: 100,
+});
+
+const browserTab = (id: number, index: number, extra: Partial<chrome.tabs.Tab> = {}) =>
+  ({ id, index, url: 'https://example.com/' + id, ...extra }) as chrome.tabs.Tab;
+
 const removedIds = () => vi.mocked(storage.commitOutlineChanges).mock.calls.flatMap(([, , ids]) => [...ids]);
 
 describe('Browser state reconciliation', () => {
@@ -331,5 +342,143 @@ describe('Browser state reconciliation', () => {
     expect(storage.commitOutlineChanges).toHaveBeenCalledWith(
       expect.any(String), expect.arrayContaining([expect.objectContaining({ id: 'root', childIds: ['win-a'] })]), expect.any(Set),
     );
+  });
+
+  it('nests new tabs at the matching Chrome position under their opener', async () => {
+    vi.mocked(storage.getAllNodes).mockResolvedValue([
+      root(['window']),
+      windowNode('window', 100, ['opener', 'tail']),
+      openTab('opener', 10, 'window', ['existing-child']),
+      openTab('existing-child', 20, 'opener'),
+      openTab('tail', 30, 'window'),
+    ]);
+    vi.mocked(chrome.windows.getAll).mockResolvedValue([{
+      id: 100,
+      tabs: [
+        browserTab(10, 0), browserTab(11, 1, { openerTabId: 10 }),
+        browserTab(21, 2, { openerTabId: 10 }), browserTab(20, 3), browserTab(30, 4),
+      ],
+    } as chrome.windows.Window]);
+
+    await reconcileTabs();
+
+    const updates = vi.mocked(storage.commitOutlineChanges).mock.calls[0][1];
+    const first = updates.find(node => node.browserTabId === 11)!;
+    const later = updates.find(node => node.browserTabId === 21)!;
+    expect(first).toMatchObject({ parentId: 'opener', openerTabNodeId: 'opener' });
+    expect(later).toMatchObject({ parentId: 'opener' });
+    expect(updates.find(node => node.id === 'opener')?.childIds).toEqual([first.id, later.id, 'existing-child']);
+    expect(updates.find(node => node.id === 'window')?.childIds).toEqual(['opener', 'tail']);
+  });
+
+  it('skips opener nesting when another branch or the pinned boundary would be crossed', async () => {
+    vi.mocked(storage.getAllNodes).mockResolvedValue([
+      root(['window']),
+      windowNode('window', 100, ['pinned', 'opener', 'other']),
+      { ...openTab('pinned', 10, 'window'), pinned: true },
+      openTab('opener', 20, 'window'),
+      openTab('other', 30, 'window'),
+    ]);
+    vi.mocked(chrome.windows.getAll).mockResolvedValue([{
+      id: 100,
+      tabs: [
+        browserTab(10, 0, { pinned: true }), browserTab(11, 1, { openerTabId: 10, pinned: false }),
+        browserTab(20, 2), browserTab(30, 3), browserTab(31, 4, { openerTabId: 20 }),
+      ],
+    } as chrome.windows.Window]);
+
+    await reconcileTabs();
+
+    const updates = vi.mocked(storage.commitOutlineChanges).mock.calls[0][1];
+    expect(updates.find(node => node.browserTabId === 11)?.parentId).toBe('window');
+    expect(updates.find(node => node.browserTabId === 31)?.parentId).toBe('window');
+  });
+
+  it('reorders live tabs inside their manual group while keeping its saved slots', async () => {
+    vi.mocked(storage.getAllNodes).mockResolvedValue([
+      root(['window']),
+      windowNode('window', 100, ['group', 'ungrouped']),
+      { ...root(['a', 'saved', 'b']), id: 'group', type: 'group', parentId: 'window' },
+      openTab('a', 10, 'group'),
+      { ...openTab('saved', 99, 'group'), status: 'saved' },
+      openTab('b', 20, 'group'),
+      openTab('ungrouped', 30, 'window'),
+    ]);
+    vi.mocked(chrome.windows.getAll).mockResolvedValue([{
+      id: 100, tabs: [browserTab(20, 0), browserTab(30, 1), browserTab(10, 2)],
+    } as chrome.windows.Window]);
+
+    await reconcileTabs();
+
+    const updates = vi.mocked(storage.commitOutlineChanges).mock.calls[0][1];
+    expect(updates.find(node => node.id === 'group')?.childIds).toEqual(['b', 'saved', 'a']);
+    expect(updates.find(node => node.id === 'a')?.parentId).toBe('group');
+    expect(updates.find(node => node.id === 'b')?.parentId).toBe('group');
+    expect(updates.find(node => node.id === 'window')?.childIds).toEqual(['group', 'ungrouped']);
+  });
+
+  it('moves a tab to its new Chrome window without pulling its still-live children across', async () => {
+    vi.mocked(storage.getAllNodes).mockResolvedValue([
+      root(['source', 'target']),
+      windowNode('source', 100, ['group']),
+      windowNode('target', 200, ['target-tab']),
+      { ...root(['opener']), id: 'group', type: 'group', parentId: 'source' },
+      openTab('opener', 10, 'group', ['child']),
+      openTab('child', 20, 'opener'),
+      { ...openTab('target-tab', 30, 'target'), browserWindowId: 200 },
+    ]);
+    vi.mocked(chrome.windows.getAll).mockResolvedValue([
+      { id: 100, tabs: [browserTab(20, 0)] },
+      { id: 200, tabs: [browserTab(10, 0, { pinned: true }), browserTab(30, 1)] },
+    ] as chrome.windows.Window[]);
+
+    await reconcileTabs();
+
+    const updates = vi.mocked(storage.commitOutlineChanges).mock.calls[0][1];
+    expect(updates.find(node => node.id === 'opener')).toMatchObject({
+      parentId: 'target', browserWindowId: 200, pinned: true, childIds: [],
+    });
+    expect(updates.find(node => node.id === 'child')).toMatchObject({ parentId: 'source', browserWindowId: 100 });
+    expect(updates.find(node => node.id === 'group')?.childIds).toEqual([]);
+  });
+
+  it('releases an automatic opener link when a Chrome reorder crosses another branch', async () => {
+    vi.mocked(storage.getAllNodes).mockResolvedValue([
+      root(['window']),
+      windowNode('window', 100, ['group']),
+      { ...root(['opener', 'other']), id: 'group', type: 'group', parentId: 'window' },
+      openTab('opener', 10, 'group', ['child']),
+      { ...openTab('child', 20, 'opener'), openerTabNodeId: 'opener' },
+      openTab('other', 30, 'group'),
+    ]);
+    vi.mocked(chrome.windows.getAll).mockResolvedValue([{
+      id: 100, tabs: [browserTab(10, 0), browserTab(30, 1), browserTab(20, 2)],
+    } as chrome.windows.Window]);
+
+    await reconcileTabs();
+
+    const updates = vi.mocked(storage.commitOutlineChanges).mock.calls[0][1];
+    expect(updates.find(node => node.id === 'group')?.childIds).toEqual(['opener', 'other', 'child']);
+    const child = updates.find(node => node.id === 'child');
+    expect(child?.parentId).toBe('group');
+    expect(child).not.toHaveProperty('openerTabNodeId');
+  });
+
+  it('keeps a detached tab linked until Chrome attaches it to a window', async () => {
+    const window = windowNode('window', 100, ['detached', 'remaining']);
+    const detached = openTab('detached', 10, 'window');
+    vi.mocked(storage.getAllNodes).mockResolvedValue([
+      root(['window']), window, detached, openTab('remaining', 20, 'window'),
+    ]);
+    vi.mocked(chrome.windows.getAll).mockResolvedValue([{
+      id: 100, tabs: [browserTab(20, 0)],
+    } as chrome.windows.Window]);
+
+    await reconcileTabs({ detachedTabIds: new Set([10]) });
+
+    const updates = vi.mocked(storage.commitOutlineChanges).mock.calls[0][1];
+    expect(updates.find(node => node.id === 'window')?.childIds).toContain('detached');
+    expect(updates.find(node => node.id === 'detached')).toBeUndefined();
+    expect(removedIds()).toEqual([]);
   });
 });

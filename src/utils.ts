@@ -10,26 +10,19 @@ export function positionalWeave(
   nodesToRemove: Set<string>
 ): string[] {
   const finalChildIds: string[] = [];
-  const activeTabsToInsert = [...activeTabIds];
-  
+  const activeIds = new Set(activeTabIds);
+  let next = 0;
+
   for (const oldId of oldChildIds) {
-    if (nodesToRemove.has(oldId)) {
-        continue;
-    }
-    if (activeTabIds.includes(oldId)) {
-        if (activeTabsToInsert.length > 0) {
-            finalChildIds.push(activeTabsToInsert.shift()!);
-        }
+    if (nodesToRemove.has(oldId)) continue;
+    if (activeIds.has(oldId)) {
+      if (next < activeTabIds.length) finalChildIds.push(activeTabIds[next++]);
     } else {
-        finalChildIds.push(oldId);
+      finalChildIds.push(oldId);
     }
   }
-  
-  for (const remainingId of activeTabsToInsert) {
-    finalChildIds.push(remainingId);
-  }
-  
-  return finalChildIds;
+
+  return finalChildIds.concat(activeTabIds.slice(next));
 }
 
 /**
