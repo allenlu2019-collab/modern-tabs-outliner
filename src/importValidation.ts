@@ -82,9 +82,14 @@ export function validateBackupData(data: any): ValidationResult {
   // 3. Validate tree structure integrity (root node existence, parent/child references)
   if (!nodeMap.has("root")) {
     errors.push("Missing required root workspace node (id: 'root')");
+  } else if (nodeMap.get("root").type !== "workspace") {
+    errors.push("Root node must be a workspace");
   }
 
   nodeMap.forEach((node) => {
+    if (new Set(node.childIds).size !== node.childIds.length) {
+      errors.push(`Node "${node.id}" lists a child more than once`);
+    }
     // Check that all childIds exist in the database and reference back to the parent
     node.childIds.forEach((childId: string) => {
       const child = nodeMap.get(childId);
@@ -113,6 +118,20 @@ export function validateBackupData(data: any): ValidationResult {
       }
     }
   });
+
+  if (errors.length === 0) {
+    const reachable = new Set<string>();
+    const pending = ["root"];
+    while (pending.length > 0) {
+      const id = pending.pop()!;
+      if (reachable.has(id)) continue;
+      reachable.add(id);
+      for (const childId of nodeMap.get(id).childIds) pending.push(childId);
+    }
+    if (reachable.size !== nodeMap.size) {
+      errors.push("Every node must be reachable from the root workspace");
+    }
+  }
 
   return {
     isValid: errors.length === 0,

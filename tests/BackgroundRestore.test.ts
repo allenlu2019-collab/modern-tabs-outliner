@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { handleMessage } from '../src/background-logic';
 import * as storage from '../src/storage';
+import type { BaseNode } from '../src/types';
 
 // Mock storage
 vi.mock('../src/storage', () => ({
@@ -9,6 +10,7 @@ vi.mock('../src/storage', () => ({
   putNodes: vi.fn(),
   removeNode: vi.fn(),
   removeSubtree: vi.fn(),
+  commitOutlineChanges: vi.fn().mockResolvedValue(true),
 }));
 
 describe('Background Restoration Logic', () => {
@@ -109,9 +111,10 @@ describe('Background Restoration Logic', () => {
       url: 'https://site1.com'
     });
     expect(chrome.tabs.create).not.toHaveBeenCalled();
-    expect(storage.putNode).toHaveBeenCalledWith(
-      expect.objectContaining({ id: 'tab-1', browserTabId: 50, browserWindowId: 500 })
-    );
+    expect(storage.putNodes).toHaveBeenCalledWith(expect.arrayContaining([
+      expect.objectContaining({ id: 'tab-1', browserTabId: 50, browserWindowId: 500 }),
+      expect.objectContaining({ id: 'win-1', browserWindowId: 500 }),
+    ]));
   });
 
   it('does not open a Chrome window when an empty saved window is restored', async () => {
@@ -123,5 +126,42 @@ describe('Background Restoration Logic', () => {
 
     expect(chrome.windows.create).not.toHaveBeenCalled();
     expect(chrome.tabs.create).not.toHaveBeenCalled();
+  });
+
+  it('writes close-and-save intent before asking Chrome to close a branch', async () => {
+    const nodes = [
+      { id: 'window', type: 'window', childIds: ['open', 'saved'], status: 'open' },
+      { id: 'open', type: 'tab', parentId: 'window', status: 'open', browserTabId: 10 },
+      { id: 'saved', type: 'tab', parentId: 'window', status: 'saved' },
+    ] as BaseNode[];
+    vi.mocked(storage.getAllNodes).mockResolvedValue(nodes);
+
+    await handleMessage({ type: 'CLOSE_AND_SAVE', nodeId: 'window' });
+
+    expect(storage.commitOutlineChanges).toHaveBeenCalledWith(JSON.stringify(nodes), [
+      expect.objectContaining({ id: 'open', saveOnClose: true }),
+    ], new Set());
+    expect(chrome.tabs.remove).toHaveBeenCalledExactlyOnceWith(10);
+    expect(storage.commitOutlineChanges).toHaveBeenCalledBefore(vi.mocked(chrome.tabs.remove));
+  });
+
+  it('restores only missing tabs in a branch that already has a live window', async () => {
+    vi.mocked(storage.getAllNodes).mockResolvedValue([
+      { id: 'window', type: 'window', childIds: ['open', 'saved'], status: 'open', browserWindowId: 100 },
+      { id: 'open', type: 'tab', parentId: 'window', status: 'open', browserTabId: 10, browserWindowId: 100 },
+      { id: 'saved', type: 'tab', parentId: 'window', status: 'saved', url: 'https://saved.example' },
+    ] as BaseNode[]);
+    vi.mocked(chrome.windows.getAll).mockResolvedValue([{ id: 100 } as chrome.windows.Window]);
+    vi.mocked(chrome.tabs.create).mockResolvedValue({ id: 11 } as chrome.tabs.Tab);
+
+    await handleMessage({ type: 'RESTORE_NODE', nodeId: 'window' });
+
+    expect(chrome.windows.create).not.toHaveBeenCalled();
+    expect(chrome.tabs.create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      windowId: 100, index: 1, url: 'https://saved.example#outliner-paused',
+    }));
+    expect(storage.putNode).toHaveBeenCalledWith(expect.objectContaining({
+      id: 'saved', parentId: 'window', browserTabId: 11, status: 'open',
+    }));
   });
 });

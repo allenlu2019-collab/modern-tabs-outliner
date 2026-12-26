@@ -77,29 +77,12 @@ describe('App React Component System Integration', () => {
     mockNodes.push(...INITIAL_NODES);
   });
 
-  it('securely processes intentional closes without hanging promises', async () => {
-    // We mock chrome.runtime.sendMessage to instantly resolve to simulate a well-behaved background worker (no hanging 'return true')
-    (global as any).chrome.runtime.sendMessage.mockResolvedValue(true);
-    
+  it('requests close-and-save through the background worker', async () => {
     render(<App />);
-
-    // Wait for async tree hydration
-    const tabTitle = await screen.findByText('Hanging Test Tab');
-    expect(tabTitle).toBeInTheDocument();
-
-    // Find the Close (X) button natively injected for open tabs
-    const closeBtn = screen.getByTitle('Close Tab');
-    
-    // Fire the close click
-    fireEvent.click(closeBtn);
-
-    // Because the mocked sendMessage securely evaluates, the sequential browser remove string should successfully trigger.
-    expect((global as any).chrome.runtime.sendMessage).toHaveBeenCalledWith({ type: "INTENTIONAL_SAVE", nodeId: 'tab-1' });
-
-    // Validate the remove function physically executes across Chrome without freezing
-    // Need a tiny flush delay since the click is async
-    await new Promise(resolve => setTimeout(resolve, 0));
-    expect((global as any).chrome.tabs.remove).toHaveBeenCalledWith(999);
+    await screen.findByText('Hanging Test Tab');
+    fireEvent.click(screen.getByTitle('Close Tab'));
+    expect(chrome.runtime.sendMessage).toHaveBeenCalledWith({ type: 'CLOSE_AND_SAVE', nodeId: 'tab-1' });
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
   });
 
   it('automatically removes empty window when last tab is deleted', async () => {
@@ -140,20 +123,11 @@ describe('App React Component System Integration', () => {
     // Give some time for async branch processing
     await new Promise(resolve => setTimeout(resolve, 10));
 
-    // Verify that intentional save message was sent
-    // We mock chrome.runtime.sendMessage in the test setup (or it should be mocked)
-    // In this test file, chrome.runtime.sendMessage is usually available via global mock
     expect(chrome.runtime.sendMessage).toHaveBeenCalledWith({
-      type: 'INTENTIONAL_SAVE',
-      nodeId: 'win-1'
+      type: 'CLOSE_AND_SAVE',
+      nodeId: 'win-1',
     });
-    expect(chrome.runtime.sendMessage).toHaveBeenCalledWith({
-      type: 'INTENTIONAL_SAVE',
-      nodeId: 'tab-1'
-    });
-
-    // Verify that tabs.remove was called
-    expect(chrome.tabs.remove).toHaveBeenCalledWith(999);
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
 
     // Verify that removeSubtree was NOT called for either
     const storage = await import('../src/storage');

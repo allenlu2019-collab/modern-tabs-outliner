@@ -8,6 +8,8 @@ export interface BaseNode {
   parentId: string | null;
   childIds: string[];
   title?: string;
+  customTitle?: boolean;
+  saveOnClose?: boolean;
   createdAt: number;
   updatedAt: number;
   sortOrder: number;

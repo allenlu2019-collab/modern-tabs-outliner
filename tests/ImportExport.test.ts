@@ -57,6 +57,16 @@ describe('Import & Export Validation', () => {
     expect(result.errors.some(e => e.includes('Mismatched parenting') || e.includes('points to parent') || e.includes('references child'))).toBe(true);
   });
 
+  it('rejects a disconnected group cycle with otherwise matching references', () => {
+    const result = validateBackupData([
+      { id: 'root', type: 'workspace', parentId: null, childIds: [] },
+      { id: 'a', type: 'group', parentId: 'b', childIds: ['b'] },
+      { id: 'b', type: 'group', parentId: 'a', childIds: ['a'] },
+    ]);
+    expect(result.isValid).toBe(false);
+    expect(result.errors).toContain('Every node must be reachable from the root workspace');
+  });
+
   it('should reject backup with invalid node types', () => {
     const invalidData = [
       { id: 'root', type: 'invalid-type-name', parentId: null, childIds: [], createdAt: 0, updatedAt: 0, sortOrder: 0 }

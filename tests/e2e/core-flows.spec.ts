@@ -166,3 +166,44 @@ test.describe('State Persistence', () => {
     await expect(page.getByRole('button', { name: 'Add Group' })).toBeVisible();
   });
 });
+
+
+test('a failed replacement rolls back both import and snapshot restore', async ({ page }) => {
+  await page.goto('/');
+  const result = await page.evaluate(async () => {
+    const storagePath = '/src/storage.ts';
+    const storage = await import(/* @vite-ignore */ storagePath);
+    const root = { id: 'root', type: 'workspace', parentId: null, childIds: [], title: 'Keep me' };
+    await storage.putNode(root);
+
+    // Force a synchronous key error after the clear and the first replacement write.
+    const malformed = [{ ...root, title: 'Replacement' }, { type: 'tab' }];
+    const attempt = async (replace: () => Promise<void>) => {
+      let rejected = false;
+      try {
+        await replace();
+      } catch {
+        rejected = true;
+      }
+      return { rejected, titles: (await storage.getAllNodes()).map((node: typeof root) => node.title) };
+    };
+    const imported = await attempt(() => storage.importNodes(malformed));
+    await new Promise<void>((resolve, reject) => {
+      const request = indexedDB.open('tab-session-manager', 2);
+      request.onerror = () => reject(request.error);
+      request.onsuccess = () => {
+        const db = request.result;
+        const tx = db.transaction('snapshots', 'readwrite');
+        tx.objectStore('snapshots').put({ id: 1, nodes: malformed });
+        tx.oncomplete = () => { db.close(); resolve(); };
+        tx.onabort = () => { db.close(); reject(tx.error); };
+      };
+    });
+    const restored = await attempt(() => storage.restoreSnapshot(1));
+    return { imported, restored };
+  });
+  expect(result).toEqual({
+    imported: { rejected: true, titles: ['Keep me'] },
+    restored: { rejected: true, titles: ['Keep me'] },
+  });
+});

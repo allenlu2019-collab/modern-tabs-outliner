@@ -7,7 +7,8 @@ vi.mock('../src/storage', () => ({
   putNode: vi.fn(),
   putNodes: vi.fn(),
   clearAllNodes: vi.fn(),
-  removeNode: vi.fn()
+  removeNode: vi.fn(),
+  commitOutlineChanges: vi.fn().mockResolvedValue(true)
 }));
 
 describe('Group Logic & Restoration', () => {
@@ -24,6 +25,7 @@ describe('Group Logic & Restoration', () => {
 
     (storage.getAllNodes as any).mockResolvedValue(mockNodes);
     (global.chrome.windows.getAll as any).mockResolvedValue([{ id: 100, type: 'normal' }]);
+    vi.mocked(chrome.tabs.create).mockResolvedValue({ id: 20, windowId: 100, active: true } as chrome.tabs.Tab);
 
     await handleMessage({ type: 'RESTORE_NODE', nodeId: 'tab-1', url: 'https://site.com' });
 

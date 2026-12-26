@@ -1,13 +1,20 @@
 import type { BaseNode } from "./types";
-import { putNodes, getAllNodes, putNode, removeNode } from "./storage";
-import { positionalWeave, calculateRestoreIndex, generateId } from "./utils";
+import { putNodes, getAllNodes, putNode, commitOutlineChanges } from "./storage";
+import { positionalWeave, generateId } from "./utils";
 
 let outlinerWindowId: number | null = null;
-let pauseReconcile = false;
-const intentionallySavedNodes = new Set<string>();
+let backgroundWork: Promise<unknown> = Promise.resolve();
+const removedTabs = new Map<number, ClosedTab>();
+
+function enqueueBackground(work: () => Promise<void>) {
+  backgroundWork = backgroundWork.then(work).catch(error => console.error("[Outliner]", error));
+}
+
+type ClosedTab = { windowId: number; isWindowClosing: boolean };
 
 type ReconcileOptions = {
   preserveMissingOpenNodes?: boolean;
+  confirmedClosedTabs?: ReadonlyMap<number, ClosedTab>;
 };
 
 type OutlinerWindowMatch = {
@@ -18,11 +25,20 @@ type OutlinerWindowMatch = {
 
 function addPausedFlag(url?: string): string {
   const originalUrl = url || "about:blank";
+  if (/(?:#|-)outliner-paused$/.test(originalUrl)) return originalUrl;
   if (!originalUrl.startsWith('http')) return originalUrl;
   if (originalUrl.includes('#')) {
     return `${originalUrl}-outliner-paused`;
   }
   return `${originalUrl}#outliner-paused`;
+}
+
+function sameTabUrl(left?: string, right?: string) {
+  return left?.replace(/(?:#|-)outliner-paused$/, "") === right?.replace(/(?:#|-)outliner-paused$/, "");
+}
+
+function isRecoverableUrl(url?: string): url is string {
+  return !!url && url !== "about:blank" && !url.startsWith("chrome://newtab");
 }
 
 function isOutlinerUrl(url: string | undefined, outlinerUrl: string): boolean {
@@ -88,175 +104,164 @@ export async function openOutlinerWindow() {
   }
 }
 
+function branchTabs(root: BaseNode, nodes: Map<string, BaseNode>): BaseNode[] {
+  const tabs: BaseNode[] = [];
+  const pending = [root.id];
+  const visited = new Set<string>();
+  while (pending.length) {
+    const id = pending.pop()!;
+    const node = nodes.get(id);
+    if (!node || visited.has(id)) continue;
+    visited.add(id);
+    if (node.type === "tab") tabs.push(node);
+    pending.push(...(node.childIds ?? []).slice().reverse());
+  }
+  return tabs;
+}
+
+async function closeAndSave(nodeId: string) {
+  const outline = await getAllNodes();
+  const nodes = new Map(outline.map(node => [node.id, node]));
+  const root = nodes.get(nodeId);
+  if (!root) return;
+
+  const tabs = (root.type === "tab" ? [root] : branchTabs(root, nodes))
+    .filter(node => node.status === "open" && node.browserTabId !== undefined);
+  if (!tabs.length) return;
+
+  // Record intent before calling Chrome so it survives a worker restart.
+  const marked = tabs.map(node => ({ ...node, saveOnClose: true }));
+  if (!await commitOutlineChanges(JSON.stringify(outline), marked, new Set())) {
+    throw new Error("The outline changed before the tabs could be saved. Try closing them again.");
+  }
+  const results = await Promise.allSettled(tabs.map(node => chrome.tabs.remove(node.browserTabId!)));
+  const failed = tabs.filter((_, index) => results[index].status === "rejected");
+  if (failed.length) {
+    await putNodes(failed);
+    console.warn("[Outliner] Some tabs could not be closed.");
+  }
+}
+
+function containingWindow(node: BaseNode, nodes: Map<string, BaseNode>) {
+  let parent = node;
+  const visited = new Set<string>();
+  while (parent.type !== "window") {
+    if (visited.has(parent.id)) return undefined;
+    visited.add(parent.id);
+    const next = parent.parentId ? nodes.get(parent.parentId) : undefined;
+    if (!next) return undefined;
+    parent = next;
+  }
+  return parent;
+}
+
+function attachRestoredTab(node: BaseNode, tab: chrome.tabs.Tab, windowId: number) {
+  if (tab.id === undefined) throw new Error("Chrome did not return a restored tab ID");
+  node.browserTabId = tab.id;
+  node.browserWindowId = windowId;
+  node.status = "open";
+  node.active = tab.active;
+  node.updatedAt = Date.now();
+  delete node.saveOnClose;
+}
+
+async function restoreNode(nodeId: string) {
+  const nodes = new Map((await getAllNodes()).map(node => [node.id, node]));
+  const node = nodes.get(nodeId);
+  if (!node || !["tab", "window", "group"].includes(node.type)) return;
+
+  const tabs = node.type === "tab" ? [node] : branchTabs(node, nodes);
+  const toRestore = tabs.filter(tab => tab.status !== "open");
+  if (!toRestore.length) return;
+
+  const openWindows = await chrome.windows.getAll();
+  const windowNode = containingWindow(node, nodes);
+  const linkedWindowId = windowNode?.status === "open" ? windowNode.browserWindowId : undefined;
+  const liveTabWindowId = tabs.find(tab => tab.status === "open")?.browserWindowId;
+  const target = openWindows.find(window => window.id === (linkedWindowId ?? liveTabWindowId));
+  const fallback = !windowNode && node.type === "tab"
+    ? openWindows.find(window => window.type === "normal") : undefined;
+  const windowId = (target ?? fallback)?.id;
+
+  if (windowId !== undefined) {
+    const ordered = windowNode ? branchTabs(windowNode, nodes) : tabs;
+    for (const tab of toRestore) {
+      const position = ordered.indexOf(tab);
+      const index = windowNode && position >= 0
+        ? ordered.slice(0, position).filter(other => other.status === "open"
+          && other.browserWindowId === windowId).length
+        : undefined;
+      const restored = await chrome.tabs.create({
+        url: node.type === "tab" ? tab.url : addPausedFlag(tab.url),
+        windowId,
+        index,
+        active: node.type === "tab",
+        pinned: tab.pinned,
+      });
+      attachRestoredTab(tab, restored, windowId);
+      await putNode(tab);
+    }
+    return;
+  }
+
+  const urls = toRestore.map(tab => node.type === "tab" ? tab.url || "about:blank" : addPausedFlag(tab.url));
+  const created = await chrome.windows.create({
+    focused: true,
+    url: node.type === "tab" ? urls[0] : urls,
+  });
+  if (created.id === undefined) throw new Error("Chrome did not return a restored window ID");
+
+  const restoredTabs = created.tabs?.length ? created.tabs
+    : await chrome.tabs.query({ windowId: created.id });
+  const linked: BaseNode[] = [];
+  for (const [index, tab] of toRestore.entries()) {
+    const restored = restoredTabs[index];
+    if (restored?.id === undefined) continue;
+    attachRestoredTab(tab, restored, created.id);
+    linked.push(tab);
+  }
+  if (!linked.length) throw new Error("Chrome did not return the restored tabs");
+
+  if (windowNode) {
+    windowNode.browserWindowId = created.id;
+    windowNode.status = "open";
+    windowNode.updatedAt = Date.now();
+    linked.push(windowNode);
+  }
+  await putNodes(linked);
+
+  // Link every tab before pinning, since pinning can change Chrome's tab order.
+  for (const tab of toRestore) {
+    if (tab.pinned && tab.status === "open") {
+      await chrome.tabs.update(tab.browserTabId!, { pinned: true });
+    }
+  }
+}
+
 export async function handleMessage(msg: any) {
-  if (msg.type === "INTENTIONAL_SAVE") {
-    intentionallySavedNodes.add(msg.nodeId);
+  if (msg.type === "CLOSE_AND_SAVE") {
+    try {
+      await closeAndSave(msg.nodeId);
+    } finally {
+      requestReconcile();
+    }
     return;
   }
   if (msg.type === "RESTORE_NODE") {
-    pauseReconcile = true;
     try {
-      const nodes = await getAllNodes();
-      const nodeMap = new Map(nodes.map(n => [n.id, n]));
-      const node = nodeMap.get(msg.nodeId);
-      if (!node) throw new Error("Restoring node find failed");
-
-      const openWindows = await chrome.windows.getAll();
-
-      if (node.type === "window" || node.type === "group") {
-        const getAllChildTabs = (n: BaseNode): BaseNode[] => {
-            if (n.type === 'tab') return [n];
-            if (!n.childIds) return [];
-            return n.childIds.flatMap(id => {
-                const child = nodeMap.get(id);
-                return child ? getAllChildTabs(child) : [];
-            });
-        };
-        const childTabs = getAllChildTabs(node);
-        if (childTabs.length === 0) {
-          pauseReconcile = false;
-          return;
-        }
-        const urls = childTabs.map(t => addPausedFlag(t.url));
-        
-        // Target window detection for branch restoration
-        let targetWindowId: number | undefined = undefined;
-        if (node.type === "group") {
-            // Find parent window in outliner
-            let curr = node;
-            while (curr && curr.parentId) {
-                const p = nodeMap.get(curr.parentId);
-                if (p?.type === 'window') {
-                    const isWinOpen = openWindows.find(w => w.id === p.browserWindowId);
-                    if (isWinOpen) targetWindowId = p.browserWindowId;
-                    break;
-                }
-                curr = p!;
-            }
-        }
-
-        if (targetWindowId) {
-            // Restore into existing window
-            for (const tNode of childTabs) {
-                 if (tNode.status !== 'open') {
-                    const restoreUrl = addPausedFlag(tNode.url);
-                    const t = await chrome.tabs.create({ url: restoreUrl, windowId: targetWindowId });
-                    tNode.browserTabId = t.id;
-                    tNode.browserWindowId = t.windowId;
-                    tNode.status = "open";
-                    tNode.updatedAt = Date.now();
-                    await putNode(tNode);
-                 }
-            }
-        } else {
-            // Create new window
-            const win = await chrome.windows.create({ focused: true, url: urls.length > 0 ? urls : undefined });
-            if (!win) {
-              pauseReconcile = false;
-              return;
-            }
-            if (node.type === 'window') {
-                node.browserWindowId = win.id;
-                node.status = "open";
-            }
-            
-            const nodesToPut: BaseNode[] = [node];
-            if (win.tabs) {
-              win.tabs.forEach((t, i) => {
-                const tabNode = childTabs[i];
-                if (tabNode) {
-                  tabNode.browserTabId = t.id;
-                  tabNode.browserWindowId = win.id;
-                  tabNode.status = "open";
-                  tabNode.active = t.active;
-                  tabNode.updatedAt = Date.now();
-                  nodesToPut.push(tabNode);
-                }
-              });
-            }
-            await putNodes(nodesToPut);
-        }
-        
-        pauseReconcile = false;
-        requestReconcile();
-        return;
-      }
-
-      // --- Tab Restoration Logic ---
-      let targetWindowId = node.browserWindowId;
-      let isWinOpen = openWindows.some(w => w.id === targetWindowId);
-      let restoredTab: chrome.tabs.Tab | undefined;
-
-      // If specific window isn't open, search up for a window ancestor
-      if (!isWinOpen && node.parentId) {
-        let currId = node.parentId;
-        while (currId) {
-          const parent = nodeMap.get(currId);
-          if (!parent) break;
-          if (parent.type === "window") {
-            const isParentOpen = openWindows.some(w => w.id === parent.browserWindowId);
-            if (!isParentOpen) {
-              const restoreUrl = msg.url || node.url || "about:blank";
-              const newWin = await chrome.windows.create({ focused: true, url: restoreUrl });
-              parent.browserWindowId = newWin.id;
-              parent.status = "open";
-              parent.updatedAt = Date.now();
-              await putNode(parent);
-              targetWindowId = newWin.id;
-              restoredTab = newWin.tabs?.[0];
-            } else {
-              targetWindowId = parent.browserWindowId;
-            }
-            isWinOpen = true;
-            break;
-          }
-          currId = parent.parentId!;
-        }
-      }
-
-      if (!isWinOpen) {
-        targetWindowId = openWindows.find(w => w.type === 'normal')?.id;
-      }
-
-      let calculatedIndex: number | undefined = undefined;
-      if (node.parentId) {
-        const parent = nodeMap.get(node.parentId);
-        if (parent && parent.childIds) {
-          calculatedIndex = calculateRestoreIndex(node.id, parent.childIds, nodeMap);
-        }
-      }
-
-      const t = restoredTab || await chrome.tabs.create({
-        url: msg.url || node.url,
-        windowId: targetWindowId,
-        index: calculatedIndex,
-        active: true
-      });
-      node.browserTabId = t.id;
-      node.browserWindowId = t.windowId;
-      node.status = "open";
-      node.active = true;
-      node.updatedAt = Date.now();
-      await putNode(node);
-      pauseReconcile = false;
-      requestReconcile();
-    } catch (err) {
-      console.error(err);
-      pauseReconcile = false;
+      await restoreNode(msg.nodeId);
+    } finally {
       requestReconcile();
     }
     return;
   }
 
   if (msg.type === "TAB_MOVED_UI") {
-    pauseReconcile = true;
-    chrome.tabs.move(msg.tabId, { windowId: msg.windowId, index: msg.index }, () => {
-       if (chrome.runtime.lastError) {
-         console.warn(`[Outliner] chrome.tabs.move: ${chrome.runtime.lastError.message}`);
-       }
-       pauseReconcile = false;
-       requestReconcile();
-    });
+    try {
+      await chrome.tabs.move(msg.tabId, { windowId: msg.windowId, index: msg.index });
+    } finally {
+      requestReconcile();
+    }
     return;
   }
 
@@ -268,8 +273,7 @@ export async function handleMessage(msg: any) {
 
 export function initializeBackground() {
   chrome.runtime.onMessage.addListener((msg) => {
-    handleMessage(msg);
-    // Don't return true — handleMessage is fire-and-forget, no response needed.
+    enqueueBackground(() => handleMessage(msg));
   });
 
   chrome.action.onClicked.addListener(openOutlinerWindow);
@@ -280,13 +284,14 @@ export function initializeBackground() {
     }
   });
 
-  chrome.runtime.onInstalled.addListener(async (details) => {
-    console.log("Extension installed and initialized. Reason:", details.reason);
-    await reconcileTabs();
-  });
+  chrome.runtime.onInstalled.addListener(() => requestReconcile());
+  chrome.runtime.onStartup.addListener(() => requestReconcile({ preserveMissingOpenNodes: true }));
 
   chrome.tabs.onCreated.addListener(() => requestReconcile());
-  chrome.tabs.onRemoved.addListener(() => requestReconcile());
+  chrome.tabs.onRemoved.addListener((tabId, info) => {
+    removedTabs.set(tabId, info);
+    requestReconcile();
+  });
   chrome.tabs.onUpdated.addListener(() => requestReconcile());
   chrome.tabs.onActivated.addListener(() => requestReconcile());
   chrome.tabs.onMoved.addListener(() => requestReconcile());
@@ -305,14 +310,13 @@ function broadcastUpdate() {
 }
 
 export async function reconcileTabs(options: ReconcileOptions = {}) {
-  let windows = await chrome.windows.getAll({ populate: true });
-  if (windows.some(w => !w.tabs)) {
-      console.warn("[Outliner] Warning: chrome.windows.getAll returned windows without tabs. Skipping incomplete windows to prevent data loss.");
-      windows = windows.filter(w => w.tabs);
-  }
+  const browserWindows = await chrome.windows.getAll({ populate: true });
+  const incompleteWindowIds = new Set(
+    browserWindows.filter(window => !window.tabs?.length).map(window => window.id),
+  );
 
   const outlinerUrl = chrome.runtime.getURL('index.html');
-  windows = windows.flatMap((window) => {
+  const windows = browserWindows.flatMap((window) => {
     const browserTabs = window.tabs || [];
     const tabs = browserTabs.filter((tab) => !isOutlinerUrl(tab.url, outlinerUrl));
 
@@ -332,18 +336,14 @@ export async function reconcileTabs(options: ReconcileOptions = {}) {
   const nodesToRemove = new Set<string>();
   const now = Date.now();
 
-  const activeWindowIds = new Set(windows.map(w => w.id));
-  const activeTabIds = new Set(windows.flatMap(w => w.tabs!.map(t => t.id)));
+  const activeWindowIds = new Set([...incompleteWindowIds, ...windows.map(w => w.id)]);
+  const liveTabs = new Map(windows.flatMap(window =>
+    (window.tabs ?? []).map(tab => [tab.id, { tab, windowId: window.id }] as const),
+  ));
 
   const existingNodes = await getAllNodes();
+  const expectedOutline = JSON.stringify(existingNodes);
   const nodeMap = new Map(existingNodes.map(n => [n.id, n]));
-
-  // Clean up intentionallySavedNodes set to prevent memory leaks
-  intentionallySavedNodes.forEach(id => {
-    if (!nodeMap.has(id)) {
-      intentionallySavedNodes.delete(id);
-    }
-  });
 
   const winByBrowserId = new Map<number | undefined, BaseNode>();
   const tabByBrowserId = new Map<number | undefined, BaseNode>();
@@ -352,8 +352,12 @@ export async function reconcileTabs(options: ReconcileOptions = {}) {
     if (node.status !== 'open') continue;
 
     const browserId = node.type === 'window' ? node.browserWindowId : node.type === 'tab' ? node.browserTabId : undefined;
-    if (!browserId) continue;
+    if (browserId === undefined) continue;
 
+    if (options.preserveMissingOpenNodes && node.type === "tab") {
+      const live = liveTabs.get(browserId);
+      if (live && (live.windowId !== node.browserWindowId || !sameTabUrl(live.tab.url, node.url))) continue;
+    }
     const browserMap = node.type === 'window' ? winByBrowserId : tabByBrowserId;
     const existing = browserMap.get(browserId);
     if (existing) {
@@ -363,130 +367,90 @@ export async function reconcileTabs(options: ReconcileOptions = {}) {
     }
   }
 
-  // --- PASS 2: Heuristic Fallback Matching (for Chrome Restarts / Snapshot Restores) ---
-  const fallbackDbWindows = existingNodes.filter(n => n.type === 'window' && n.status === 'open' && (!n.browserWindowId || !activeWindowIds.has(n.browserWindowId)));
-  const fallbackDbTabs = existingNodes.filter(n => n.type === 'tab' && n.status === 'open' && (!n.browserTabId || !activeTabIds.has(n.browserTabId)));
+  const recoveryNodes = options.preserveMissingOpenNodes ? existingNodes : [];
+  const recoveryTabs = recoveryNodes.filter(node => node.type === "tab" && node.status === "open"
+    && !nodesToRemove.has(node.id) && !node.saveOnClose && !incompleteWindowIds.has(node.browserWindowId));
 
-  const isDescendant = (node: BaseNode, ancestorId: string): boolean => {
-      let curr: BaseNode | undefined = node;
-      while (curr) {
-          if (curr.id === ancestorId) return true;
-          curr = curr.parentId ? nodeMap.get(curr.parentId) : undefined;
-      }
-      return false;
-  };
-
-  for (const w of windows) {
-      let winNode = winByBrowserId.get(w.id);
-      if (!winNode) {
-          // Heuristic Window Match
-          let bestMatchWin: BaseNode | undefined;
-          let maxScore = 0;
-          for (const fWin of fallbackDbWindows) {
-              const getWinTabs = (nodeId: string): BaseNode[] => {
-                  const n = nodeMap.get(nodeId);
-                  if (!n) return [];
-                  if (n.type === 'tab') return [n];
-                  return (n.childIds || []).flatMap(getWinTabs);
-              };
-              const fWinTabs = getWinTabs(fWin.id);
-              const fWinUrls = new Set(fWinTabs.map(t => t.url).filter(u => u && u !== 'about:blank' && !u.startsWith('chrome://newtab')));
-              
-              let score = 0;
-              for (const t of (w.tabs || [])) {
-                  if (t.url && fWinUrls.has(t.url)) score++;
-              }
-              if (score > maxScore) {
-                  maxScore = score;
-                  bestMatchWin = fWin;
-              }
-          }
-          
-          const validUrlsCount = (w.tabs || []).filter(t => t.url && t.url !== 'about:blank' && !t.url.startsWith('chrome://newtab')).length;
-          if (bestMatchWin && maxScore > 0 && (maxScore >= 2 || maxScore === validUrlsCount)) {
-              winNode = bestMatchWin;
-              winNode.browserWindowId = w.id; // Link it
-              winByBrowserId.set(w.id, winNode);
-              fallbackDbWindows.splice(fallbackDbWindows.indexOf(bestMatchWin), 1);
-          }
-      }
-
-      for (const t of (w.tabs || [])) {
-          let tabNode = tabByBrowserId.get(t.id);
-          if (!tabNode) {
-              const validUrl = t.url && t.url !== 'about:blank' && !t.url.startsWith('chrome://newtab');
-              if (validUrl) {
-                  let matchIdx = -1;
-                  if (winNode) {
-                     matchIdx = fallbackDbTabs.findIndex(n => n.url === t.url && n.status === 'open' && isDescendant(n, winNode.id));
-                     if (matchIdx === -1) matchIdx = fallbackDbTabs.findIndex(n => n.url === t.url && isDescendant(n, winNode.id));
-                  }
-                  if (matchIdx === -1) matchIdx = fallbackDbTabs.findIndex(n => n.url === t.url && n.status === 'open');
-                  if (matchIdx === -1) matchIdx = fallbackDbTabs.findIndex(n => n.url === t.url);
-                  
-                  if (matchIdx !== -1) {
-                      tabNode = fallbackDbTabs[matchIdx];
-                      tabNode.browserTabId = t.id; // Link it
-                      tabByBrowserId.set(t.id, tabNode);
-                      fallbackDbTabs.splice(matchIdx, 1);
-                  }
-              }
-          }
-      }
+  if (options.preserveMissingOpenNodes) {
+    // Browser IDs can be reused across sessions. Keep a window binding only if a tab confirms it.
+    for (const window of windows) {
+      const linked = winByBrowserId.get(window.id);
+      if (linked && !window.tabs?.some(tab => {
+        const node = tabByBrowserId.get(tab.id);
+        return node && containingWindow(node, nodeMap)?.id === linked.id;
+      })) winByBrowserId.delete(window.id);
+    }
   }
-  // --- END PASS 2 ---
 
-  // Remove missing tabs first so an absent window can be deleted in the same pass
-  // when its final tab disappears.
-  for (const node of existingNodes) {
-    if (
-      node.status === "open" &&
-      node.type === "tab" &&
-      node.browserTabId &&
-      !activeTabIds.has(node.browserTabId)
-    ) {
-      if (intentionallySavedNodes.has(node.id)) {
-        node.status = "saved";
-        node.active = false;
-        nodesToSave.push(node);
-        intentionallySavedNodes.delete(node.id);
-      } else if (options.preserveMissingOpenNodes) {
-        node.status = "saved";
-        node.active = false;
-        delete node.browserTabId;
-        delete node.browserWindowId;
-        nodesToSave.push(node);
-      } else {
-        nodesToRemove.add(node.id);
+  const linkedWindows = new Set(Array.from(winByBrowserId.entries())
+    .filter(([id]) => activeWindowIds.has(id)).map(([, node]) => node.id));
+  const linkedTabs = new Set(Array.from(tabByBrowserId.entries())
+    .filter(([id]) => liveTabs.has(id)).map(([, node]) => node.id));
+
+  for (const window of windows) {
+    let windowNode = winByBrowserId.get(window.id);
+    if (!windowNode || !linkedWindows.has(windowNode.id)) {
+      const urls = (window.tabs ?? []).map(tab => tab.url).filter(isRecoverableUrl);
+      const candidates = recoveryNodes.filter(node => node.type === "window" && node.status === "open"
+        && !nodesToRemove.has(node.id) && !linkedWindows.has(node.id)
+        && !incompleteWindowIds.has(node.browserWindowId)
+        && urls.length > 0 && urls.every(url => recoveryTabs.some(tab =>
+          !linkedTabs.has(tab.id) && containingWindow(tab, nodeMap)?.id === node.id
+          && sameTabUrl(tab.url, url))));
+      if (candidates.length === 1) {
+        windowNode = candidates[0];
+        winByBrowserId.set(window.id, windowNode);
+        windowNode.browserWindowId = window.id;
+        linkedWindows.add(windowNode.id);
+      }
+    }
+
+    if (!windowNode) continue;
+    for (const tab of window.tabs ?? []) {
+      if (linkedTabs.has(tabByBrowserId.get(tab.id)?.id ?? "") || !isRecoverableUrl(tab.url)) continue;
+      const candidates = recoveryTabs.filter(node => !linkedTabs.has(node.id)
+        && containingWindow(node, nodeMap)?.id === windowNode.id && sameTabUrl(node.url, tab.url));
+      if (candidates.length === 1) {
+        const node = candidates[0];
+        node.browserTabId = tab.id;
+        tabByBrowserId.set(tab.id, node);
+        linkedTabs.add(node.id);
       }
     }
   }
 
+  // Absence alone does not mean the user closed a tab.
   for (const node of existingNodes) {
-    if (
-      node.status === "open" &&
-      node.type === "window" &&
-      node.browserWindowId &&
-      !activeWindowIds.has(node.browserWindowId)
-    ) {
-        if (intentionallySavedNodes.has(node.id)) {
-          node.status = "saved";
-          nodesToSave.push(node);
-          intentionallySavedNodes.delete(node.id);
-        } else {
-          const childrenIds = node.childIds || [];
-          const hasAnyChildren = childrenIds.some(id => nodeMap.has(id) && !nodesToRemove.has(id));
-          if (!hasAnyChildren) {
-            nodesToRemove.add(node.id);
-          } else {
-            node.status = "saved";
-            if (options.preserveMissingOpenNodes) {
-              delete node.browserWindowId;
-            }
-            nodesToSave.push(node);
-          }
-        }
+    if (node.status !== "open" || node.type !== "tab" || nodesToRemove.has(node.id)
+        || linkedTabs.has(node.id) || incompleteWindowIds.has(node.browserWindowId)) {
+      continue;
     }
+
+    const closure = node.browserTabId === undefined
+      ? undefined : options.confirmedClosedTabs?.get(node.browserTabId);
+    const confirmedClosed = closure && closure.windowId === node.browserWindowId;
+    // Chrome also reports tab removals during a window close, including shutdown.
+    const keep = !confirmedClosed || closure.isWindowClosing || options.preserveMissingOpenNodes || node.saveOnClose
+      || node.customTitle || node.color || node.tags?.length || node.childIds?.length;
+    if (keep) {
+      node.status = "saved";
+      node.active = false;
+      delete node.browserTabId;
+      delete node.browserWindowId;
+      delete node.saveOnClose;
+      nodesToSave.push(node);
+    } else {
+      nodesToRemove.add(node.id);
+    }
+  }
+
+  for (const node of existingNodes) {
+    if (node.status !== "open" || node.type !== "window" || linkedWindows.has(node.id) || incompleteWindowIds.has(node.browserWindowId)) {
+      continue;
+    }
+    node.status = "saved";
+    delete node.browserWindowId;
+    nodesToSave.push(node);
   }
 
   // Track which window IDs the reconciler knows about, to update root.childIds.
@@ -496,7 +460,7 @@ export async function reconcileTabs(options: ReconcileOptions = {}) {
     let winNode = winByBrowserId.get(w.id);
     if (!winNode) {
       winNode = {
-        id: `win-${w.id}`,
+        id: `win-${generateId()}`,
         type: "window",
         parentId: "root",
         childIds: [],
@@ -534,14 +498,15 @@ export async function reconcileTabs(options: ReconcileOptions = {}) {
           status: "open",
           browserTabId: t.id,
           browserWindowId: w.id,
-          active: t.active
+          active: t.active,
+          pinned: t.pinned
         };
       } else {
         tabNode.status = "open";
         
         const isLoadingPlaceholder = t.status === 'loading' && (!t.title || t.title === 'New Tab' || t.title === t.url);
         if (!isLoadingPlaceholder) {
-            tabNode.title = t.title || tabNode.title;
+            if (!tabNode.customTitle) tabNode.title = t.title || tabNode.title;
             tabNode.favIconUrl = t.favIconUrl || tabNode.favIconUrl;
         }
         const isValidUrl = t.url && t.url !== 'about:blank' && !t.url.startsWith('chrome://newtab');
@@ -554,7 +519,7 @@ export async function reconcileTabs(options: ReconcileOptions = {}) {
 
         // VIRTUAL PARENTING: Preserve a group parent if the tab was placed in one.
         const parentNode = nodeMap.get(tabNode.parentId ?? '');
-        if (parentNode?.type !== 'group') {
+        if (parentNode?.type !== 'group' && containingWindow(tabNode, nodeMap)?.id !== winNode.id) {
           tabNode.parentId = winNode.id;
         }
       }
@@ -576,7 +541,8 @@ export async function reconcileTabs(options: ReconcileOptions = {}) {
 
   const reconciledWindowIdSet = new Set(reconciledWindowIds);
   for (const node of existingNodes) {
-    if (node.type !== 'window' || reconciledWindowIdSet.has(node.id)) continue;
+    if (node.type !== 'window' || reconciledWindowIdSet.has(node.id)
+        || (node.status === 'open' && incompleteWindowIds.has(node.browserWindowId))) continue;
 
     const hasValidChildren = (node.childIds || []).some((childId) => {
       const child = nodeMap.get(childId);
@@ -602,7 +568,7 @@ export async function reconcileTabs(options: ReconcileOptions = {}) {
       id: "root",
       type: "workspace",
       parentId: null,
-      childIds: windows.map(w => `win-${w.id}`),
+      childIds: reconciledWindowIds,
       createdAt: now,
       updatedAt: now,
       sortOrder: 0
@@ -685,43 +651,17 @@ export async function reconcileTabs(options: ReconcileOptions = {}) {
     }
   });
 
-  if (uniqueNodesToSave.size > 0) {
-     await putNodes(Array.from(uniqueNodesToSave.values()));
-  }
-  
-  if (nodesToRemove.size > 0) {
-     for (const dyingId of nodesToRemove) {
-        await removeNode(dyingId);
-     }
+  const changed = Array.from(uniqueNodesToSave.values()).filter(node => !nodesToRemove.has(node.id));
+  if (changed.length || nodesToRemove.size) {
+    const applied = await commitOutlineChanges(expectedOutline, changed, nodesToRemove);
+    if (!applied) {
+      requestReconcile(options);
+      return false;
+    }
   }
 
   broadcastUpdate();
-}
-
-let isReconciling = false;
-let pendingReconcile = false;
-let pendingReconcileOptions: ReconcileOptions = {};
-
-async function safeReconcile(options: ReconcileOptions = {}) {
-  if (pauseReconcile) return;
-  if (isReconciling) {
-    pendingReconcile = true;
-    pendingReconcileOptions.preserveMissingOpenNodes ||= options.preserveMissingOpenNodes;
-    return;
-  }
-
-  isReconciling = true;
-  try {
-    await reconcileTabs(options);
-  } finally {
-    isReconciling = false;
-    if (pendingReconcile) {
-      pendingReconcile = false;
-      const nextOptions = pendingReconcileOptions;
-      pendingReconcileOptions = {};
-      safeReconcile(nextOptions);
-    }
-  }
+  return true;
 }
 
 let reconcileTimer: ReturnType<typeof setTimeout> | null = null;
@@ -732,6 +672,14 @@ function requestReconcile(options: ReconcileOptions = {}) {
   reconcileTimer = setTimeout(() => {
     const nextOptions = scheduledReconcileOptions;
     scheduledReconcileOptions = {};
-    safeReconcile(nextOptions);
+    enqueueBackground(async () => {
+      const confirmedClosedTabs = new Map(removedTabs);
+      const applied = await reconcileTabs({ ...nextOptions, confirmedClosedTabs });
+      if (applied) {
+        for (const [tabId, windowId] of confirmedClosedTabs) {
+          if (removedTabs.get(tabId) === windowId) removedTabs.delete(tabId);
+        }
+      }
+    });
   }, 250);
 }

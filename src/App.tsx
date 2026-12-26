@@ -16,7 +16,7 @@ import {
 } from '@dnd-kit/sortable';
 import { useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
-import { getAllNodes, putNode, putNodes, removeNode, removeSubtree, createSnapshot, getSnapshots, restoreSnapshot, deleteSnapshot, importNodes } from './storage';
+import { getAllNodes, putNode, putNodes, renameNode, removeNode, removeSubtree, createSnapshot, getSnapshots, restoreSnapshot, deleteSnapshot, importNodes } from './storage';
 import type { BaseNode, TreeNode } from './types';
 import { generateId } from './utils';
 import { pushToGitHub, pullFromGitHub } from './githubService';
@@ -124,8 +124,7 @@ const NodeItem = ({ node, depth, isDragActive, forceExpand }: { node: TreeNode; 
     e.stopPropagation();
     try {
       if (typeof chrome !== 'undefined' && chrome.tabs && node.browserTabId) {
-        chrome.runtime.sendMessage({ type: "INTENTIONAL_SAVE", nodeId: node.id }).catch(() => {});
-        chrome.tabs.remove(node.browserTabId);
+        await chrome.runtime.sendMessage({ type: "CLOSE_AND_SAVE", nodeId: node.id });
       }
     } catch (err) {
       console.error(err);
@@ -161,41 +160,10 @@ const NodeItem = ({ node, depth, isDragActive, forceExpand }: { node: TreeNode; 
     }
   };
 
-  // Close all open browser tabs in this branch; let the background reconciler
-  // broadcast TREE_UPDATED naturally (avoids the race where we refresh before tabs close).
   const closeBranch = async (e: React.MouseEvent) => {
     e.stopPropagation();
-    try {
-      const allFlatNodes = await getAllNodes();
-      const nodeMap = new Map(allFlatNodes.map(n => [n.id, n]));
-      
-      const getAllTabs = (id: string): BaseNode[] => {
-        const n = nodeMap.get(id);
-        if (!n) return [];
-        if (n.type === 'tab') return [n];
-        return (n.childIds || []).flatMap(cid => getAllTabs(cid));
-      };
-
-      const tabsToClose = getAllTabs(node.id).filter(t => t.status === 'open');
-      
-      if (typeof chrome !== 'undefined' && chrome.tabs) {
-        for (const t of tabsToClose) {
-           if (t.browserTabId) {
-             // Pre-register as intentional saves so reconciler preserves them.
-             chrome.runtime.sendMessage({ type: "INTENTIONAL_SAVE", nodeId: t.id }).catch(() => {});
-           }
-        }
-        if (node.type === 'window') {
-          chrome.runtime.sendMessage({ type: "INTENTIONAL_SAVE", nodeId: node.id }).catch(() => {});
-        }
-        // Close actual browser tabs — background onRemoved will trigger reconcile + TREE_UPDATED.
-        for (const t of tabsToClose) {
-          if (t.browserTabId) chrome.tabs.remove(t.browserTabId).catch(() => {});
-        }
-      }
-      // Do NOT dispatch REFRESH_TREE here — background will broadcast after reconcile.
-    } catch(err) {
-      console.error(err);
+    if (typeof chrome !== 'undefined' && chrome.runtime) {
+      await chrome.runtime.sendMessage({ type: "CLOSE_AND_SAVE", nodeId: node.id }).catch(console.error);
     }
   };
 
@@ -229,9 +197,7 @@ const NodeItem = ({ node, depth, isDragActive, forceExpand }: { node: TreeNode; 
       return;
     }
     try {
-      const updatedNode = { ...node, title: editTitle, updatedAt: Date.now() };
-      delete (updatedNode as any).children;
-      await putNode(updatedNode);
+      await renameNode(node.id, editTitle);
       setIsEditing(false);
       window.dispatchEvent(new CustomEvent('REFRESH_TREE'));
     } catch(err) {

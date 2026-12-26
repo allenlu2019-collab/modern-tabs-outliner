@@ -41,6 +41,22 @@ export async function putNode(node: BaseNode): Promise<void> {
   });
 }
 
+export async function renameNode(id: string, title: string): Promise<void> {
+  const db = await getDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, "readwrite");
+    const store = tx.objectStore(STORE_NAME);
+    const request = store.get(id);
+    request.onsuccess = () => {
+      if (request.result) {
+        store.put({ ...request.result, title, customTitle: true, updatedAt: Date.now() });
+      }
+    };
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error);
+  });
+}
+
 export async function putNodes(nodes: BaseNode[]): Promise<void> {
   if (nodes.length === 0) return;
   const db = await getDB();
@@ -112,6 +128,53 @@ export async function clearAllNodes(): Promise<void> {
   });
 }
 
+async function writeOutline(
+  write: (store: IDBObjectStore) => void,
+  expected?: string,
+): Promise<boolean> {
+  const db = await getDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, "readwrite");
+    const store = tx.objectStore(STORE_NAME);
+    let applied = false;
+    tx.oncomplete = () => resolve(applied);
+    tx.onabort = () => reject(tx.error ?? new Error("Outline update aborted"));
+
+    const apply = () => {
+      try {
+        write(store);
+        applied = true;
+      } catch (error) {
+        tx.abort();
+        reject(error);
+      }
+    };
+
+    if (expected === undefined) {
+      apply();
+    } else {
+      const current = store.getAll();
+      current.onsuccess = () => {
+        if (JSON.stringify(current.result) === expected) apply();
+      };
+    }
+  });
+}
+
+export function commitOutlineChanges(expected: string, nodes: BaseNode[], removed: Set<string>) {
+  return writeOutline(store => {
+    for (const node of nodes) store.put(node);
+    for (const id of removed) store.delete(id);
+  }, expected);
+}
+
+async function replaceOutline(nodes: BaseNode[]): Promise<void> {
+  await writeOutline(store => {
+    store.clear();
+    for (const node of nodes) store.put(node);
+  });
+}
+
 // --- Snapshot Features ---
 
 export async function createSnapshot(): Promise<Snapshot> {
@@ -162,16 +225,7 @@ export async function restoreSnapshot(id: number): Promise<void> {
     request.onerror = () => reject(tx.error);
   });
 
-  // Clear existing nodes and put the snapshot nodes
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, "readwrite");
-    const store = tx.objectStore(STORE_NAME);
-    store.clear();
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
-
-  await putNodes(snapshot.nodes);
+  await replaceOutline(snapshot.nodes);
 }
 
 export async function deleteSnapshot(id: number): Promise<void> {
@@ -198,6 +252,7 @@ export async function importNodes(nodes: BaseNode[]): Promise<void> {
     if (sanitized.status === "open") {
       sanitized.status = "saved";
     }
+    delete sanitized.saveOnClose;
     delete sanitized.browserTabId;
     delete sanitized.browserWindowId;
     if (sanitized.active) {
@@ -206,15 +261,5 @@ export async function importNodes(nodes: BaseNode[]): Promise<void> {
     return sanitized;
   });
 
-  // 3. Clear existing store and put the sanitized nodes
-  const db = await getDB();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, "readwrite");
-    const store = tx.objectStore(STORE_NAME);
-    store.clear();
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
-
-  await putNodes(sanitizedNodes);
+  await replaceOutline(sanitizedNodes);
 }
