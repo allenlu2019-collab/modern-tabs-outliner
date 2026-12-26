@@ -69,7 +69,7 @@ const TabIcon = ({ url, favIconUrl }: { url?: string; favIconUrl?: string }) => 
 // during the drag. All layout updates are handled by us in handleDragEnd.
 const noopSortingStrategy = () => null;
 
-const NodeItem = ({ node, depth, isDragActive, forceExpand }: { node: TreeNode; depth: number; isDragActive: boolean; forceExpand?: boolean }) => {
+const NodeItem = ({ node, isDragActive, forceExpand }: { node: TreeNode; isDragActive: boolean; forceExpand?: boolean }) => {
   const [collapsed, setCollapsed] = useState(node.collapsed ?? (node.type === 'window' && node.status !== 'open'));
   const [isEditing, setIsEditing] = useState(false);
   const [editTitle, setEditTitle] = useState(node.title || '');
@@ -98,7 +98,6 @@ const NodeItem = ({ node, depth, isDragActive, forceExpand }: { node: TreeNode; 
   const style = {
     transform: CSS.Translate.toString(transform),
     transition,
-    marginLeft: `${depth * 20}px`,
     opacity: isDragging ? 0.3 : 1,
     zIndex: isDragging ? 10 : 1
   };
@@ -306,7 +305,7 @@ const NodeItem = ({ node, depth, isDragActive, forceExpand }: { node: TreeNode; 
       {!displayCollapsed && node.children && node.children.length > 0 && (
         <div className="node-children">
           {node.children.map(child => (
-            <NodeItem key={child.id} node={child} depth={depth + 1} isDragActive={isDragActive} forceExpand={forceExpand} />
+            <NodeItem key={child.id} node={child} isDragActive={isDragActive} forceExpand={forceExpand} />
           ))}
         </div>
       )}
@@ -1028,7 +1027,7 @@ function App() {
       <DndContext sensors={sensors} collisionDetection={closestCenter} onDragStart={handleDragStart} onDragEnd={handleDragEnd}>
         <SortableContext items={allNodeIds} strategy={noopSortingStrategy}>
           {filteredTree.map(node => (
-            <NodeItem key={node.id} node={node} depth={0} isDragActive={activeId !== null} forceExpand={isSearching} />
+            <NodeItem key={node.id} node={node} isDragActive={activeId !== null} forceExpand={isSearching} />
           ))}
         </SortableContext>
 
