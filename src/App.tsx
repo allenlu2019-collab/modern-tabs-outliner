@@ -82,6 +82,7 @@ const NodeItem = ({ node, isDragActive, forceExpand }: { node: TreeNode; isDragA
   }, [node.status, node.type, node.collapsed]);
 
   const displayCollapsed = forceExpand ? false : collapsed;
+  const hasChildren = node.children.length > 0;
 
   const {
     attributes,
@@ -101,6 +102,33 @@ const NodeItem = ({ node, isDragActive, forceExpand }: { node: TreeNode; isDragA
     opacity: isDragging ? 0.3 : 1,
     zIndex: isDragging ? 10 : 1
   };
+
+  const branchControl = (
+    <button
+      type="button"
+      className="drag-handle"
+      {...attributes}
+      {...listeners}
+      aria-label={hasChildren ? (displayCollapsed ? 'Expand branch' : 'Collapse branch') : 'Drag item'}
+      aria-expanded={hasChildren ? !displayCollapsed : undefined}
+      onClick={event => {
+        if (!hasChildren) return;
+        event.stopPropagation();
+        setCollapsed(!displayCollapsed);
+      }}
+      onKeyDown={event => {
+        if (hasChildren && event.key === 'Enter') {
+          event.preventDefault();
+          event.stopPropagation();
+          setCollapsed(!displayCollapsed);
+        } else {
+          listeners?.onKeyDown?.(event);
+        }
+      }}
+    >
+      <span aria-hidden="true">{hasChildren ? (displayCollapsed ? '+' : '−') : '·'}</span>
+    </button>
+  );
 
   const handleTabClick = async () => {
     if (node.type !== 'tab') return;
@@ -209,8 +237,7 @@ const NodeItem = ({ node, isDragActive, forceExpand }: { node: TreeNode; isDragA
     <div className="tree-node" ref={setNodeRef} style={style}>
       {node.type === 'window' || node.type === 'group' ? (
         <div className="group-header" onClick={() => setCollapsed(!displayCollapsed)}>
-          <span className="drag-handle" {...attributes} {...listeners}>⣿</span>
-          <span className="collapser">{displayCollapsed ? '▶ ' : '▼ '}</span>
+          {branchControl}
           <span className="node-icon">{node.type === 'window' ? '🪟' : '📁'}</span>
           {isEditing ? (
             <form onSubmit={handleRename} className="inline-edit" onClick={(e) => e.stopPropagation()}>
@@ -261,13 +288,7 @@ const NodeItem = ({ node, isDragActive, forceExpand }: { node: TreeNode; isDragA
         </div>
       ) : node.type === 'note' || node.type === 'separator' ? (
         <div className="node-content">
-          <span className="drag-handle" {...attributes} {...listeners}>⣿</span>
-          {node.children.length > 0 && (
-            <button className="btn-icon" aria-label={displayCollapsed ? "Expand branch" : "Collapse branch"}
-              aria-expanded={!displayCollapsed} onClick={() => setCollapsed(!displayCollapsed)}>
-              {displayCollapsed ? '▶' : '▼'}
-            </button>
-          )}
+          {branchControl}
           {node.type === 'note'
             ? <span className="outline-note">{node.title || 'Empty note'}</span>
             : <hr className="outline-separator" aria-label={node.title || 'Separator'} />}
@@ -281,16 +302,7 @@ const NodeItem = ({ node, isDragActive, forceExpand }: { node: TreeNode; isDragA
           onClick={handleTabClick}
           title={node.status !== 'open' ? 'Click to restore this tab' : undefined}
         >
-          <span className="drag-handle" {...attributes} {...listeners}>⣿</span>
-          {node.children.length > 0 && (
-            <button className="btn-icon" aria-label={displayCollapsed ? "Expand branch" : "Collapse branch"}
-              aria-expanded={!displayCollapsed} onClick={event => {
-                event.stopPropagation();
-                setCollapsed(!displayCollapsed);
-              }}>
-              {displayCollapsed ? '▶' : '▼'}
-            </button>
-          )}
+          {branchControl}
           <TabIcon url={node.url} favIconUrl={node.favIconUrl} />
           <div className={`node-title ${node.active ? 'active-tab' : ''}`} title={node.title}>{node.title}</div>
           <div className="node-actions">

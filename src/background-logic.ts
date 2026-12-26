@@ -48,16 +48,29 @@ function isOutlinerUrl(url: string | undefined, outlinerUrl: string): boolean {
   return url === outlinerUrl || url === `${outlinerUrl}/` || !!url?.startsWith(`${outlinerUrl}#`) || !!url?.startsWith(`${outlinerUrl}?`);
 }
 
+function isOutlinerTab(tab: chrome.tabs.Tab, outlinerUrl: string): boolean {
+  return isOutlinerUrl(tab.url, outlinerUrl) || isOutlinerUrl(tab.pendingUrl, outlinerUrl);
+}
+
+function isOriginalOutlinerPage(url?: string): boolean {
+  return /^chrome-extension:\/\/eggkanocgddhmamlbiijnphhppkpkmkl\/(?:activesessionview|options)\.html(?:[?#]|$)/.test(url ?? "");
+}
+
+function isPopupPlaceholder(url?: string): boolean {
+  return !url || url === "about:blank" || url.startsWith("chrome://newtab")
+    || url.startsWith("chrome-error://chromewebdata");
+}
+
 async function findOutlinerWindows(outlinerUrl: string): Promise<OutlinerWindowMatch[]> {
   const windows = await chrome.windows.getAll({ populate: true });
   return windows
     .map((window) => {
       const tabs = window.tabs || [];
-      const outlinerTabs = tabs.filter((tab) => isOutlinerUrl(tab.url, outlinerUrl));
+      const outlinerTabs = tabs.filter((tab) => isOutlinerTab(tab, outlinerUrl));
       return {
         window,
         outlinerTabs,
-        hasOtherTabs: tabs.some((tab) => !isOutlinerUrl(tab.url, outlinerUrl)),
+        hasOtherTabs: tabs.some((tab) => !isOutlinerTab(tab, outlinerUrl)),
       };
     })
     .filter((match) => match.outlinerTabs.length > 0);
@@ -414,20 +427,32 @@ export async function reconcileTabs(options: ReconcileOptions = {}) {
   );
 
   const outlinerUrl = chrome.runtime.getURL('index.html');
-  const windows = browserWindows.flatMap((window) => {
-    const browserTabs = window.tabs || [];
-    const tabs = browserTabs.filter((tab) => !isOutlinerUrl(tab.url, outlinerUrl));
+  const utilityTabs = new Map<number, number | undefined>();
+  const windows = browserWindows.flatMap(window => {
+    const browserTabs = window.tabs ?? [];
+    const tabs = browserTabs.filter(tab => {
+      const isUtilityPage = isOutlinerTab(tab, outlinerUrl)
+        || isOriginalOutlinerPage(tab.url) || isOriginalOutlinerPage(tab.pendingUrl);
+      if (!isUtilityPage) return true;
+      if (tab.id !== undefined) utilityTabs.set(tab.id, window.id);
+      return false;
+    });
 
+    // During an update, a popup can temporarily report only blank or error pages.
+    // Wait for a committed or pending destination before making it an outline window.
+    const unresolvedPopup = window.type === 'popup' && tabs.length > 0
+      && tabs.every(tab => isPopupPlaceholder(tab.url) && isPopupPlaceholder(tab.pendingUrl));
+    if (unresolvedPopup) {
+      incompleteWindowIds.add(window.id);
+      return [];
+    }
     if (tabs.length === 0) {
-      if (window.type === 'popup' && browserTabs.length > 0) {
+      if (window.type === 'popup' && browserTabs.some(tab => isOutlinerTab(tab, outlinerUrl))) {
         outlinerWindowId = window.id ?? null;
       }
       return [];
     }
-
-    if (tabs.length === browserTabs.length) return [window];
-
-    return [{ ...window, tabs }];
+    return tabs.length === browserTabs.length ? [window] : [{ ...window, tabs }];
   });
 
   const nodesToSave: BaseNode[] = [];
@@ -443,11 +468,27 @@ export async function reconcileTabs(options: ReconcileOptions = {}) {
   const expectedOutline = JSON.stringify(existingNodes);
   const nodeMap = new Map(existingNodes.map(n => [n.id, n]));
 
+  for (const node of existingNodes) {
+    if (node.type !== "tab" || node.customTitle || node.color || node.tags?.length || node.childIds?.length) continue;
+    const isTrackedOutlinerTab = node.status === "open" && node.browserTabId !== undefined
+      && utilityTabs.has(node.browserTabId) && utilityTabs.get(node.browserTabId) === node.browserWindowId;
+    const parent = nodeMap.get(node.parentId ?? "");
+    const isEmptySavedWindow = node.status === "saved" && !node.userSaved && !node.pinned
+      && /^chrome:\/\/newtab\/?$/.test(node.url ?? "")
+      && parent?.type === "window" && parent.status === "saved" && parent.title === "Window"
+      && !parent.customTitle && !parent.color && !parent.tags?.length && !parent.keepEmpty
+      && parent.childIds.length === 1 && parent.childIds[0] === node.id;
+    if (isOutlinerUrl(node.url, outlinerUrl) || isOriginalOutlinerPage(node.url)
+        || (isTrackedOutlinerTab && isPopupPlaceholder(node.url)) || isEmptySavedWindow) {
+      nodesToRemove.add(node.id);
+    }
+  }
+
   const winByBrowserId = new Map<number | undefined, BaseNode>();
   const tabByBrowserId = new Map<number | undefined, BaseNode>();
 
   for (const node of existingNodes) {
-    if (node.status !== 'open') continue;
+    if (node.status !== 'open' || nodesToRemove.has(node.id)) continue;
 
     const browserId = node.type === 'window' ? node.browserWindowId : node.type === 'tab' ? node.browserTabId : undefined;
     if (browserId === undefined) continue;
@@ -536,6 +577,7 @@ export async function reconcileTabs(options: ReconcileOptions = {}) {
       node.active = false;
       delete node.browserTabId;
       delete node.browserWindowId;
+      if (node.saveOnClose) node.userSaved = true;
       delete node.saveOnClose;
       nodesToSave.push(node);
     } else {

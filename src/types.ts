@@ -10,6 +10,7 @@ export interface BaseNode {
   title?: string;
   customTitle?: boolean;
   saveOnClose?: boolean;
+  userSaved?: boolean;
   keepEmpty?: boolean;
   createdAt: number;
   updatedAt: number;

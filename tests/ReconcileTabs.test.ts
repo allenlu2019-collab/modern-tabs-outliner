@@ -497,4 +497,84 @@ describe('Browser state reconciliation', () => {
     expect(updates.find(node => node.id === tab.id)?.parentId).toBe(note.id);
     expect(updates.find(node => node.id === window.id)?.childIds).toEqual([]);
   });
+
+  it.each(['about:blank', 'chrome-error://chromewebdata/'])(
+    'does not create an outline window for a popup waiting on its destination (%s)', async url => {
+      vi.mocked(chrome.windows.getAll).mockResolvedValue([
+        { id: 42, type: 'popup', tabs: [browserTab(7, 0, { url })] },
+        { id: 100, type: 'normal', tabs: [browserTab(10, 0, { url: 'about:blank' })] },
+      ] as chrome.windows.Window[]);
+
+      await reconcileTabs();
+
+      const nodes = vi.mocked(storage.commitOutlineChanges).mock.calls[0][1];
+      expect(nodes.some(node => node.browserWindowId === 42)).toBe(false);
+      expect(nodes).toContainEqual(expect.objectContaining({ browserTabId: 10, url: 'about:blank' }));
+    },
+  );
+
+  it('drops an already tracked placeholder when Chrome reports the pending outliner URL', async () => {
+    const known = windowNode('popup', 42, ['placeholder']);
+    const placeholder = { ...openTab('placeholder', 7, 'popup'), browserWindowId: 42, url: 'about:blank' };
+    vi.mocked(storage.getAllNodes).mockResolvedValue([root([known.id]), known, placeholder]);
+    vi.mocked(chrome.windows.getAll).mockResolvedValue([{
+      id: 42, type: 'popup', tabs: [browserTab(7, 0, {
+        url: 'about:blank', pendingUrl: 'chrome-extension://modern-outliner/index.html',
+      })],
+    } as chrome.windows.Window]);
+
+    await reconcileTabs();
+
+    expect(removedIds()).toEqual(['placeholder', 'popup']);
+  });
+
+  it('cleans up a saved outliner-only window without removing a legitimate saved blank tab', async () => {
+    const ghost = { ...windowNode('ghost', 42, ['outliner']), status: 'saved', browserWindowId: undefined } as BaseNode;
+    const real = { ...windowNode('real', 100, ['blank']), status: 'saved', browserWindowId: undefined } as BaseNode;
+    const helper = { ...openTab('outliner', 7, 'ghost'), status: 'saved', url: 'chrome-extension://modern-outliner/index.html' } as BaseNode;
+    const blank = { ...openTab('blank', 8, 'real'), status: 'saved', url: 'about:blank' } as BaseNode;
+    vi.mocked(storage.getAllNodes).mockResolvedValue([root([ghost.id, real.id]), ghost, real, helper, blank]);
+    vi.mocked(chrome.windows.getAll).mockResolvedValue([]);
+
+    await reconcileTabs();
+
+    expect(removedIds()).toEqual(['outliner', 'ghost']);
+    expect(storage.commitOutlineChanges).toHaveBeenCalledWith(expect.any(String),
+      expect.arrayContaining([expect.objectContaining({ id: 'root', childIds: ['real'] })]), expect.any(Set));
+  });
+
+  it('cleans legacy utility and default New Tab windows while retaining saved browsing content', async () => {
+    const archives = [
+      ['utility', 'chrome-extension://eggkanocgddhmamlbiijnphhppkpkmkl/options.html', false],
+      ['empty', 'chrome://newtab/', false],
+      ['intentional', 'chrome://newtab/', true],
+      ['website', 'https://example.com/', false],
+    ] as const;
+    vi.mocked(storage.getAllNodes).mockResolvedValue([
+      root(archives.map(([id]) => id)),
+      ...archives.flatMap(([id, url, userSaved], index): BaseNode[] => [
+        { ...windowNode(id, 100, [id + '-tab']), title: 'Window', status: 'saved', browserWindowId: undefined },
+        { ...openTab(id + '-tab', index, id), url, status: 'saved', userSaved },
+      ]),
+    ]);
+    vi.mocked(chrome.windows.getAll).mockResolvedValue([]);
+
+    await reconcileTabs();
+
+    expect(removedIds()).toEqual(['utility-tab', 'empty-tab', 'utility', 'empty']);
+    expect(storage.commitOutlineChanges).toHaveBeenCalledWith(expect.any(String),
+      expect.arrayContaining([expect.objectContaining({ id: 'root', childIds: ['intentional', 'website'] })]), expect.any(Set));
+  });
+
+  it('keeps the original outliner utility popup out of the live tree', async () => {
+    vi.mocked(chrome.windows.getAll).mockResolvedValue([{
+      id: 42, type: 'popup', tabs: [browserTab(10, 0, {
+        url: 'chrome-extension://eggkanocgddhmamlbiijnphhppkpkmkl/activesessionview.html',
+      })],
+    } as chrome.windows.Window]);
+
+    await reconcileTabs();
+
+    expect(storage.commitOutlineChanges).not.toHaveBeenCalled();
+  });
 });

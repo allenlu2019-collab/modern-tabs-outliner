@@ -12,7 +12,7 @@
 @media (prefers-color-scheme: dark) {
   :root {
     --bg-color: #0f172a;
-    --text-color: #f8fafc;
+    --text-color: #d6dee9;
     --item-bg: #1e293b;
     --item-border: #334155;
     --item-hover: #334155;
@@ -32,6 +32,7 @@ body {
 
 .outliner-container {
   --tree-font-size: 11px;
+  --tree-row-height: 16px;
   display: flex;
   flex-direction: column;
   gap: 1px;
@@ -72,7 +73,7 @@ body {
   content: '';
   position: absolute;
   inset-inline-start: -10px;
-  top: 10px;
+  top: calc(var(--tree-row-height) / 2);
   width: 9px;
   border-top: 1px solid var(--item-border);
   pointer-events: none;
@@ -85,7 +86,7 @@ body {
   background-color: transparent;
   border: 1px solid transparent;
   border-radius: 3px;
-  min-height: 20px;
+  min-height: var(--tree-row-height);
   cursor: pointer;
   transition: all 0.1s ease;
   width: 100%;
@@ -144,7 +145,7 @@ body {
 .node-title {
   flex: 1 1 auto;
   font-size: var(--tree-font-size);
-  line-height: 16px;
+  line-height: 14px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -159,18 +160,30 @@ body {
 .drag-handle {
   cursor: grab;
   color: var(--text-color);
-  opacity: 0.3;
-  margin-right: 2px;
-  font-size: 11px;
-  line-height: 1;
-  user-select: none;
-  display: flex;
-  align-items: center;
-  padding: 0 2px;
+  opacity: 0.7;
+  background: none;
+  border: 0;
+  padding: 0;
+  margin-right: 3px;
+  display: grid;
+  place-items: center;
+  flex: 0 0 12px;
+  min-height: 14px;
 }
 
-.drag-handle:hover {
-  opacity: 0.8;
+.drag-handle > span {
+  display: grid;
+  place-items: center;
+  width: 9px;
+  height: 9px;
+  border: 1px solid currentColor;
+  font: 9px/7px ui-monospace, monospace;
+  user-select: none;
+}
+
+.drag-handle:hover,
+.drag-handle:focus-visible {
+  opacity: 1;
 }
 
 .drag-handle:active {
@@ -216,7 +229,7 @@ body {
   opacity: 0.6;
   padding: 0 3px;
   min-width: 18px;
-  min-height: 18px;
+  min-height: 14px;
   border-radius: 4px;
   font-size: 11px;
   line-height: 1;
@@ -232,9 +245,9 @@ body {
 
 .window-header, .group-header {
   font-size: var(--tree-font-size);
-  line-height: 16px;
+  line-height: 14px;
   font-weight: 600;
-  min-height: 20px;
+  min-height: var(--tree-row-height);
   color: var(--accent);
   cursor: pointer;
   display: flex;
@@ -246,14 +259,6 @@ body {
 
 .window-header:hover, .group-header:hover {
   background-color: var(--item-hover);
-}
-
-.collapser {
-  width: 11px;
-  flex: 0 0 11px;
-  display: inline-block;
-  font-size: 10px;
-  opacity: 0.7;
 }
 
 .node-icon {

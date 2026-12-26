@@ -95,7 +95,7 @@ test('keeps a named branch across restart and selectively restores one tab', asy
     context = await launch();
     outliner = await openOutliner(context);
     await expect.poll(async () => (await originalTabs()).map(tab => tab?.status)).toEqual(['saved', 'saved']);
-    await outliner.getByText('Research collection').locator('..').locator('.collapser').click();
+    await outliner.getByText('Research collection').locator('..').getByRole('button', { name: 'Expand branch' }).click();
     await outliner.getByText('Research source A', { exact: true }).click();
     await expect.poll(async () => (await originalTabs()).map(tab => tab?.status)).toEqual(['open', 'saved']);
 
@@ -165,6 +165,46 @@ test('nests an opener child and moves a pinned last tab without closing it', asy
       [fixture.sourceTab, true], [fixture.targetPinned, true], [fixture.opener, false], [fixture.child, false],
     ]);
     await expect(openerBranch.getByText('Opened child', { exact: true })).toBeVisible();
+  } finally {
+    await context.close();
+  }
+});
+
+test('reconciling an outliner popup while it loads leaves no saved window behind', async () => {
+  const extensionPath = resolve('dist');
+  const context = await chromium.launchPersistentContext('', {
+    channel: 'chromium',
+    headless: true,
+    args: [`--disable-extensions-except=${extensionPath}`, `--load-extension=${extensionPath}`],
+  });
+
+  try {
+    const worker = context.serviceWorkers()[0] ?? await context.waitForEvent('serviceworker');
+    const outliner = await context.newPage();
+    await outliner.goto(worker.url().replace(/background\.js$/, 'index.html'));
+    const popup = await outliner.evaluate(() => chrome.windows.create({ type: 'popup', url: 'about:blank' }));
+
+    const reconcile = () => outliner.evaluate(() => new Promise<void>((resolve, reject) => {
+      const listener = (message: { type: string }) => {
+        if (message.type !== 'TREE_UPDATED') return;
+        chrome.runtime.onMessage.removeListener(listener);
+        resolve();
+      };
+      chrome.runtime.onMessage.addListener(listener);
+      chrome.runtime.sendMessage({ type: 'FORCE_RECONCILE' }).catch(reject);
+    }));
+
+    await reconcile();
+    expect((await readOutline(outliner)).some(node => node.browserWindowId === popup.id)).toBe(false);
+
+    await outliner.evaluate(async tabId => {
+      await chrome.tabs.update(tabId, { url: chrome.runtime.getURL('index.html') });
+    }, popup.tabs![0].id!);
+    await reconcile();
+    await outliner.evaluate(async windowId => { await chrome.windows.remove(windowId); }, popup.id!);
+    await reconcile();
+
+    expect((await readOutline(outliner)).filter(node => node.type === 'window' && node.status === 'saved')).toEqual([]);
   } finally {
     await context.close();
   }
