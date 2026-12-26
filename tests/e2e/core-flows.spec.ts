@@ -207,3 +207,45 @@ test('a failed replacement rolls back both import and snapshot restore', async (
     restored: { rejected: true, titles: ['Keep me'] },
   });
 });
+
+test('previews a real Tabs Outliner export and restores the pre-import snapshot', async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Add Group' }).click();
+  await expect(page.getByText('NEW GROUP')).toBeVisible();
+  await page.getByRole('button', { name: 'Backup & Restore' }).click();
+
+  const input = page.getByLabel('Choose a Tabs Outliner .tree file');
+  const fixture = 'tests/tabs-outliner-export.fixture.tree';
+  const preview = page.getByRole('region', { name: 'Tabs Outliner import preview' });
+  await input.setInputFiles(fixture);
+  await expect(preview).toContainText('2 windows');
+  await expect(preview).toContainText('3 tabs');
+  await expect(preview).toContainText('Fixture note: keep this context.');
+  await expect(preview).toContainText('1 unavailable link');
+
+  await preview.getByRole('button', { name: 'Cancel' }).click();
+  await expect(preview).toBeHidden();
+  await expect(page.getByText('Imported from Tabs Outliner')).toHaveCount(0);
+  await expect(page.getByText('No backups found.')).toBeVisible();
+
+  await input.setInputFiles(fixture);
+  await preview.getByRole('button', { name: 'Import tree' }).click();
+  await expect(page.getByText('Imported from Tabs Outliner', { exact: true })).toBeVisible();
+  await expect(page.getByText('Fixture note: keep this context.', { exact: true })).toBeVisible();
+  await expect(page.getByText('NEW GROUP')).toBeVisible();
+
+  const search = page.getByPlaceholder(/Search tabs/);
+  await search.fill('https://migration-fixture.example/child');
+  const sourceBranch = page.getByText('migration-fixture.example', { exact: true })
+    .locator('xpath=ancestor::div[contains(concat(" ",normalize-space(@class)," "), " tree-node ")][1]');
+  await expect(sourceBranch.getByText('Migration fixture child', { exact: true })).toBeVisible();
+  await search.clear();
+
+  await page.getByRole('button', { name: 'Backup & Restore' }).click();
+  const recovery = page.locator('.snapshot-item').filter({ hasText: 'Before Tabs Outliner import' });
+  await expect(recovery).toBeVisible();
+  page.once('dialog', dialog => dialog.accept());
+  await recovery.getByRole('button', { name: 'Restore', exact: true }).click();
+  await expect(page.getByText('Imported from Tabs Outliner', { exact: true })).toHaveCount(0);
+  await expect(page.getByText('NEW GROUP')).toBeVisible();
+});

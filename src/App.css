@@ -673,3 +673,49 @@ body {
   to { transform: rotate(360deg); }
 }
 
+
+.outline-note {
+  flex: 1;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.outline-separator {
+  flex: 1;
+  border: 0;
+  border-top: 1px solid currentColor;
+  opacity: 0.35;
+}
+
+.migration-picker {
+  display: grid;
+  gap: 0.35rem;
+  margin-block: 0.75rem;
+}
+
+.migration-hint,
+.migration-preview p {
+  margin-block: 0.45rem;
+}
+
+.migration-preview {
+  padding: 0.75rem;
+  margin-block: 0.75rem;
+  border: 1px solid #666;
+  border-radius: 6px;
+}
+
+.migration-preview h3 {
+  margin: 0;
+}
+
+.migration-sample {
+  margin-block: 0.75rem;
+  padding: 0;
+  list-style: none;
+}
+
+.migration-sample li {
+  overflow-wrap: anywhere;
+}

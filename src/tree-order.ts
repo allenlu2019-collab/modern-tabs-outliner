@@ -1,14 +1,14 @@
 import type { BaseNode } from "./types";
 import { positionalWeave } from "./utils";
 
-export function branchTabs(root: BaseNode, nodes: Map<string, BaseNode>): BaseNode[] {
+export function branchTabs(root: BaseNode, nodes: Map<string, BaseNode>, stopAtWindows = false): BaseNode[] {
   const tabs: BaseNode[] = [];
   const pending = [root.id];
   const visited = new Set<string>();
   while (pending.length) {
     const id = pending.pop()!;
     const node = nodes.get(id);
-    if (!node || visited.has(id)) continue;
+    if (!node || visited.has(id) || (stopAtWindows && node.type === "window" && id !== root.id)) continue;
     visited.add(id);
     if (node.type === "tab") tabs.push(node);
     pending.push(...(node.childIds ?? []).slice().reverse());

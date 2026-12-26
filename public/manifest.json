@@ -21,6 +21,9 @@
     "service_worker": "background.js",
     "type": "module"
   },
+  "commands": {
+    "open-outliner": { "description": "Open or focus Modern Tabs Outliner" }
+  },
   "action": {
     "default_title": "Open Tabs Outliner",
     "default_icon": {

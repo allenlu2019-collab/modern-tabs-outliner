@@ -190,4 +190,22 @@ describe('Background Restoration Logic', () => {
     expect(chrome.tabs.remove).toHaveBeenCalledWith(11);
     expect(chrome.windows.remove).not.toHaveBeenCalled();
   });
+
+  it('keeps tabs under a nested saved window closed when restoring the outer window', async () => {
+    vi.mocked(storage.getAllNodes).mockResolvedValue([
+      { id: 'outer', type: 'window', childIds: ['outer-tab', 'note'], status: 'saved' },
+      { id: 'outer-tab', type: 'tab', childIds: [], parentId: 'outer', url: 'https://outer.example', status: 'saved' },
+      { id: 'note', type: 'note', childIds: ['inner'], parentId: 'outer' },
+      { id: 'inner', type: 'window', childIds: ['inner-tab'], parentId: 'note', status: 'saved' },
+      { id: 'inner-tab', type: 'tab', childIds: [], parentId: 'inner', url: 'https://inner.example', status: 'saved' },
+    ] as BaseNode[]);
+    vi.mocked(chrome.windows.create).mockResolvedValue({ id: 200, tabs: [{ id: 20 }] } as chrome.windows.Window);
+
+    await handleMessage({ type: 'RESTORE_NODE', nodeId: 'outer' });
+
+    expect(chrome.windows.create).toHaveBeenCalledExactlyOnceWith({
+      focused: true, url: ['https://outer.example#outliner-paused'],
+    });
+    expect(vi.mocked(storage.putNodes).mock.calls[0][0].map(node => node.id)).toEqual(['outer-tab', 'outer']);
+  });
 });

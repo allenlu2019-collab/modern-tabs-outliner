@@ -16,11 +16,12 @@ import {
 } from '@dnd-kit/sortable';
 import { useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
-import { getAllNodes, putNode, putNodes, renameNode, removeSubtree, createSnapshot, getSnapshots, restoreSnapshot, deleteSnapshot, importNodes } from './storage';
+import { getAllNodes, putNode, putNodes, renameNode, removeSubtree, createSnapshot, getSnapshots, restoreSnapshot, deleteSnapshot, importNodes, appendTabsOutlinerImport } from './storage';
 import type { BaseNode, TreeNode } from './types';
 import { generateId } from './utils';
 import { pushToGitHub, pullFromGitHub } from './githubService';
 import { validateBackupData } from './importValidation';
+import { parseTabsOutlinerExport, type TabsOutlinerImport } from './tabsOutlinerImport';
 import './App.css';
 
 // TreeNode is imported from types.ts — children is always populated during loadTree.
@@ -69,16 +70,16 @@ const TabIcon = ({ url, favIconUrl }: { url?: string; favIconUrl?: string }) => 
 const noopSortingStrategy = () => null;
 
 const NodeItem = ({ node, depth, isDragActive, forceExpand }: { node: TreeNode; depth: number; isDragActive: boolean; forceExpand?: boolean }) => {
-  const [collapsed, setCollapsed] = useState(node.type === 'window' && node.status !== 'open');
+  const [collapsed, setCollapsed] = useState(node.collapsed ?? (node.type === 'window' && node.status !== 'open'));
   const [isEditing, setIsEditing] = useState(false);
   const [editTitle, setEditTitle] = useState(node.title || '');
 
   // Auto-expand on status change (e.g. when a saved window is opened)
   useEffect(() => {
     if (node.type === 'window' || node.type === 'group') {
-      setCollapsed(node.status !== 'open');
+      setCollapsed(node.collapsed ?? (node.status !== 'open'));
     }
-  }, [node.status, node.type]);
+  }, [node.status, node.type, node.collapsed]);
 
   const displayCollapsed = forceExpand ? false : collapsed;
 
@@ -259,6 +260,22 @@ const NodeItem = ({ node, depth, isDragActive, forceExpand }: { node: TreeNode; 
             <button className="btn-icon" onClick={node.type === 'window' ? removeWindowNodeBtn : removeNodeBtn} title="Remove" aria-label="Remove">🗑️</button>
           </div>
         </div>
+      ) : node.type === 'note' || node.type === 'separator' ? (
+        <div className="node-content">
+          <span className="drag-handle" {...attributes} {...listeners}>⣿</span>
+          {node.children.length > 0 && (
+            <button className="btn-icon" aria-label={displayCollapsed ? "Expand branch" : "Collapse branch"}
+              aria-expanded={!displayCollapsed} onClick={() => setCollapsed(!displayCollapsed)}>
+              {displayCollapsed ? '▶' : '▼'}
+            </button>
+          )}
+          {node.type === 'note'
+            ? <span className="outline-note">{node.title || 'Empty note'}</span>
+            : <hr className="outline-separator" aria-label={node.title || 'Separator'} />}
+          <div className="node-actions">
+            <button className="btn-icon" onClick={removeNodeBtn} title="Remove Node" aria-label="Remove Node">🗑️</button>
+          </div>
+        </div>
       ) : (
         <div
           className={`node-content ${node.status !== 'open' ? 'closed-tab' : ''}`}
@@ -266,6 +283,15 @@ const NodeItem = ({ node, depth, isDragActive, forceExpand }: { node: TreeNode; 
           title={node.status !== 'open' ? 'Click to restore this tab' : undefined}
         >
           <span className="drag-handle" {...attributes} {...listeners}>⣿</span>
+          {node.children.length > 0 && (
+            <button className="btn-icon" aria-label={displayCollapsed ? "Expand branch" : "Collapse branch"}
+              aria-expanded={!displayCollapsed} onClick={event => {
+                event.stopPropagation();
+                setCollapsed(!displayCollapsed);
+              }}>
+              {displayCollapsed ? '▶' : '▼'}
+            </button>
+          )}
           <TabIcon url={node.url} favIconUrl={node.favIconUrl} />
           <div className={`node-title ${node.active ? 'active-tab' : ''}`} title={node.title}>{node.title}</div>
           <div className="node-actions">
@@ -293,6 +319,10 @@ function App() {
   const [activeId, setActiveId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [showSnapshots, setShowSnapshots] = useState(false);
+  const [legacyImport, setLegacyImport] = useState<TabsOutlinerImport | null>(null);
+  const [legacyError, setLegacyError] = useState<string | null>(null);
+  const [legacyBusy, setLegacyBusy] = useState(false);
+  const [snapshotError, setSnapshotError] = useState<string | null>(null);
   const [snapshots, setSnapshots] = useState<any[]>([]);
   const [gitToken, setGitToken] = useState('');
   const [gitRepo, setGitRepo] = useState('');
@@ -387,6 +417,41 @@ function App() {
     };
     reader.readAsText(file);
     e.target.value = '';
+  };
+
+  const previewTabsOutlinerImport = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.currentTarget.files?.[0];
+    event.currentTarget.value = "";
+    if (!file) return;
+    setLegacyImport(null);
+    setLegacyError(null);
+    setLegacyBusy(true);
+    try {
+      setLegacyImport(parseTabsOutlinerExport(await file.text()));
+    } catch (error) {
+      setLegacyError(error instanceof SyntaxError ? "This file is not valid JSON." : String(error instanceof Error ? error.message : error));
+    } finally {
+      setLegacyBusy(false);
+    }
+  };
+
+  const confirmTabsOutlinerImport = async () => {
+    if (!legacyImport || legacyBusy) return;
+    setLegacyBusy(true);
+    setLegacyError(null);
+    try {
+      await appendTabsOutlinerImport(legacyImport.group, legacyImport.nodes);
+      setLegacyImport(null);
+      setShowSnapshots(false);
+      void loadTree();
+      if (typeof chrome !== 'undefined' && chrome.runtime) {
+        chrome.runtime.sendMessage({ type: "FORCE_RECONCILE" }).catch(() => {});
+      }
+    } catch (error) {
+      setLegacyError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setLegacyBusy(false);
+    }
   };
 
   const handlePushGitHub = async () => {
@@ -794,6 +859,39 @@ function App() {
                 </label>
               </div>
 
+              <div className="backup-section-title">Migrate from Tabs Outliner</div>
+              <p className="migration-hint">In Tabs Outliner, go to Options, then Backup → Export Tree To File.</p>
+              <label className="migration-picker">
+                <span>Choose a Tabs Outliner .tree file</span>
+                <input type="file" accept=".tree,.json" disabled={legacyBusy} onChange={previewTabsOutlinerImport} />
+              </label>
+              {legacyError && <p role="alert" className="github-status error">{legacyError}</p>}
+              {legacyImport && (
+                <section className="migration-preview" aria-label="Tabs Outliner import preview">
+                  <h3>Import preview</h3>
+                  <p>{Object.entries(legacyImport.counts).map(([kind, count]) => count + " " + (count === 1 ? kind.slice(0, -1) : kind)).join(" · ")}</p>
+                  <p>Imports into a new group. Your current outline stays in place and a recovery snapshot is saved.</p>
+                  {(legacyImport.unavailableLinks > 0 || legacyImport.unknownItems > 0) && (
+                    <ul>
+                      {legacyImport.unavailableLinks > 0 && <li>{legacyImport.unavailableLinks} {legacyImport.unavailableLinks === 1 ? "unavailable link will be kept as a plain-text note." : "unavailable links will be kept as plain-text notes."}</li>}
+                      {legacyImport.unknownItems > 0 && <li>{legacyImport.unknownItems} {legacyImport.unknownItems === 1 ? "unsupported item will be kept as a group." : "unsupported items will be kept as groups."} Their children stay in place.</li>}
+                    </ul>
+                  )}
+                  <p>Window sizes, icons, custom styles, and browser IDs are skipped. Tabs start saved.</p>
+                  <ul className="migration-sample">
+                    {legacyImport.sample.map(node => (
+                      <li key={node.id} style={{ paddingInlineStart: Math.min(node.depth, 6) * 12 }}>{node.title}</li>
+                    ))}
+                  </ul>
+                  {legacyImport.nodes.length - 1 > legacyImport.sample.length
+                    && <p>+ {legacyImport.nodes.length - 1 - legacyImport.sample.length} more items</p>}
+                  <div className="file-sync-buttons">
+                    <button className="btn-primary" disabled={legacyBusy} onClick={confirmTabsOutlinerImport}>Import tree</button>
+                    <button className="btn-secondary" disabled={legacyBusy} onClick={() => { setLegacyImport(null); setLegacyError(null); }}>Cancel</button>
+                  </div>
+                </section>
+              )}
+
               <div className="github-sync-container">
                 <div 
                   className="github-settings-toggle" 
@@ -875,6 +973,7 @@ function App() {
               </div>
 
               <div className="backup-section-title">Local Snapshots</div>
+              {snapshotError && <p role="alert" className="github-status error">{snapshotError}</p>}
               
               <div className="snapshot-list">
                 {snapshots.length === 0 ? (
@@ -883,6 +982,7 @@ function App() {
                   snapshots.map(snap => (
                     <div key={snap.id} className="snapshot-item">
                       <div className="snapshot-info">
+                        {snap.label && <strong>{snap.label}</strong>}
                         <div className="snapshot-time">
                           {new Date(snap.createdAt).toLocaleString()} 
                           <span className="relative-time"> {timeAgo(snap.createdAt)}</span>
@@ -892,7 +992,13 @@ function App() {
                       <div className="snapshot-actions">
                         <button className="btn-restore" onClick={async () => {
                           if (window.confirm("Restore this backup? Your current outliner structure will be entirely overwritten.")) {
-                            await restoreSnapshot(snap.id);
+                            setSnapshotError(null);
+                            try {
+                              await restoreSnapshot(snap.id);
+                            } catch (error) {
+                              setSnapshotError(error instanceof Error ? error.message : String(error));
+                              return;
+                            }
                             setShowSnapshots(false);
                             window.dispatchEvent(new CustomEvent('REFRESH_TREE'));
                             if (typeof chrome !== 'undefined' && chrome.runtime) {

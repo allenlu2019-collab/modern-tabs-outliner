@@ -175,6 +175,42 @@ async function replaceOutline(nodes: BaseNode[]): Promise<void> {
   });
 }
 
+export async function appendTabsOutlinerImport(group: BaseNode, nodes: BaseNode[]): Promise<void> {
+  const db = await getDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction([STORE_NAME, SNAPSHOT_STORE], "readwrite");
+    const outline = tx.objectStore(STORE_NAME);
+    const snapshots = tx.objectStore(SNAPSHOT_STORE);
+    const current = outline.getAll();
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error ?? new Error("Tabs Outliner import aborted"));
+
+    current.onsuccess = () => {
+      const latest = snapshots.openKeyCursor(null, "prev");
+      latest.onsuccess = () => {
+        try {
+          const existing: BaseNode[] = current.result;
+          const now = Date.now();
+          const id = Math.max(now, Number(latest.result?.key ?? 0) + 1);
+          const root = existing.find(node => node.id === "root") ?? {
+            id: "root", type: "workspace", parentId: null,
+            childIds: existing.filter(node => node.parentId === "root").map(node => node.id),
+            createdAt: now, updatedAt: now, sortOrder: 0,
+          };
+          snapshots.add({
+            id, createdAt: now, label: "Before Tabs Outliner import", nodeCount: existing.length, nodes: existing,
+          } satisfies Snapshot);
+          for (const node of nodes) outline.add(node);
+          outline.put({ ...root, childIds: [...root.childIds, group.id], updatedAt: now });
+        } catch (error) {
+          tx.abort();
+          reject(error);
+        }
+      };
+    };
+  });
+}
+
 // --- Snapshot Features ---
 
 export async function createSnapshot(): Promise<Snapshot> {
@@ -205,6 +241,7 @@ export async function getSnapshots(): Promise<Omit<Snapshot, 'nodes'>[]> {
       const metadata = request.result.map(snap => ({
         id: snap.id,
         createdAt: snap.createdAt,
+        label: snap.label,
         nodeCount: snap.nodeCount
       }));
       resolve(metadata.sort((a, b) => b.createdAt - a.createdAt));

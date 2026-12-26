@@ -481,4 +481,20 @@ describe('Browser state reconciliation', () => {
     expect(updates.find(node => node.id === 'detached')).toBeUndefined();
     expect(removedIds()).toEqual([]);
   });
+
+  it('keeps a restored tab under an imported note outside any saved window', async () => {
+    const window = windowNode('window', 100, []);
+    const note = { ...root(['tab']), id: 'note', type: 'note', parentId: 'root' } as BaseNode;
+    const tab = openTab('tab', 10, note.id);
+    vi.mocked(storage.getAllNodes).mockResolvedValue([root([window.id, note.id]), window, note, tab]);
+    vi.mocked(chrome.windows.getAll).mockResolvedValue([{
+      id: 100, tabs: [browserTab(10, 0)],
+    } as chrome.windows.Window]);
+
+    await reconcileTabs();
+
+    const updates = vi.mocked(storage.commitOutlineChanges).mock.calls[0][1];
+    expect(updates.find(node => node.id === tab.id)?.parentId).toBe(note.id);
+    expect(updates.find(node => node.id === window.id)?.childIds).toEqual([]);
+  });
 });

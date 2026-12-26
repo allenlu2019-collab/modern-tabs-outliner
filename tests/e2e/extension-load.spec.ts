@@ -34,6 +34,8 @@ test('compiled extension registers its service worker', async () => {
     let [worker] = context.serviceWorkers();
     worker ||= await context.waitForEvent('serviceworker');
     expect(worker.url()).toContain('/background.js');
+    const commands = await worker.evaluate(() => chrome.commands.getAll());
+    expect(commands).toContainEqual(expect.objectContaining({ name: 'open-outliner' }));
   } finally {
     await context.close();
   }

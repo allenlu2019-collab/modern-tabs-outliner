@@ -1,4 +1,4 @@
-export type NodeType = "workspace" | "window" | "tab" | "group" | "separator";
+export type NodeType = "workspace" | "window" | "tab" | "group" | "note" | "separator";
 export type NodeStatus = "open" | "saved" | "restoring" | "crashed" | "missing";
 
 // Flat representation for storage
@@ -10,6 +10,7 @@ export interface BaseNode {
   title?: string;
   customTitle?: boolean;
   saveOnClose?: boolean;
+  keepEmpty?: boolean;
   createdAt: number;
   updatedAt: number;
   sortOrder: number;
@@ -40,5 +41,6 @@ export interface Snapshot {
   id: number;
   createdAt: number;
   nodeCount: number;
+  label?: string;
   nodes: BaseNode[];
 }

@@ -107,13 +107,13 @@ export async function openOutlinerWindow() {
   }
 }
 
-async function closeAndSave(nodeId: string, includeDescendants = false) {
+async function closeAndSave(nodeId: string, includeDescendants = false, stopAtWindows = false) {
   const outline = await getAllNodes();
   const nodes = new Map(outline.map(node => [node.id, node]));
   const root = nodes.get(nodeId);
   if (!root) return;
 
-  const tabs = (root.type === "tab" && !includeDescendants ? [root] : branchTabs(root, nodes))
+  const tabs = (root.type === "tab" && !includeDescendants ? [root] : branchTabs(root, nodes, stopAtWindows))
     .filter(node => node.status === "open" && node.browserTabId !== undefined);
   if (!tabs.length) return;
 
@@ -145,7 +145,23 @@ async function restoreNode(nodeId: string) {
   const node = nodes.get(nodeId);
   if (!node || !["tab", "window", "group"].includes(node.type)) return;
 
-  const tabs = node.type === "tab" ? [node] : branchTabs(node, nodes);
+  await restoreNodeTabs(node, nodes);
+  if (node.type !== "group") return;
+
+  const pending = [...node.childIds].reverse();
+  const visited = new Set([node.id]);
+  while (pending.length) {
+    const id = pending.pop()!;
+    const descendant = nodes.get(id);
+    if (!descendant || visited.has(id)) continue;
+    visited.add(id);
+    if (descendant.type === "window") await restoreNodeTabs(descendant, nodes);
+    pending.push(...descendant.childIds.slice().reverse());
+  }
+}
+
+async function restoreNodeTabs(node: BaseNode, nodes: Map<string, BaseNode>) {
+  const tabs = node.type === "tab" ? [node] : branchTabs(node, nodes, true);
   const toRestore = tabs.filter(tab => tab.status !== "open");
   if (!toRestore.length) return;
 
@@ -159,7 +175,7 @@ async function restoreNode(nodeId: string) {
   const windowId = (target ?? fallback)?.id;
 
   if (windowId !== undefined) {
-    const ordered = windowNode ? branchTabs(windowNode, nodes) : tabs;
+    const ordered = windowNode ? branchTabs(windowNode, nodes, true) : tabs;
     for (const tab of toRestore) {
       const position = ordered.indexOf(tab);
       const index = windowNode && position >= 0
@@ -251,7 +267,7 @@ async function moveOutlineNode(nodeId: string, targetId: string, draggingDown: b
   if (node.type === "window") return;
   const window = containingWindow(node, nodes);
   if (window?.status !== "open" || window.browserWindowId === undefined) {
-    await closeAndSave(node.id, true);
+    await closeAndSave(node.id, true, true);
     return;
   }
   await moveBrowserBranch(node, window, nodes, window.browserWindowId);
@@ -263,7 +279,7 @@ async function moveBrowserBranch(
   nodes: Map<string, BaseNode>,
   windowId: number,
 ) {
-  const moving = branchTabs(node, nodes).filter(tab => tab.status === "open" && tab.browserTabId !== undefined);
+  const moving = branchTabs(node, nodes, true).filter(tab => tab.status === "open" && tab.browserTabId !== undefined);
   if (!moving.length) return;
 
   const movingIds = new Set(moving.map(tab => tab.browserTabId));
@@ -283,7 +299,7 @@ async function moveBrowserBranch(
 
   const physical = (await chrome.tabs.query({ windowId })).sort((a, b) => a.index - b.index);
   const byId = new Map(physical.map(tab => [tab.id, tab]));
-  const desired = branchTabs(window, nodes).flatMap(tab => {
+  const desired = branchTabs(window, nodes, true).flatMap(tab => {
     const live = byId.get(tab.browserTabId);
     return tab.status === "open" && live ? [live] : [];
   });
@@ -349,6 +365,9 @@ export function initializeBackground() {
   });
 
   chrome.action.onClicked.addListener(openOutlinerWindow);
+  chrome.commands?.onCommand.addListener(command => {
+    if (command === "open-outliner") enqueueBackground(openOutlinerWindow);
+  });
 
   chrome.windows.onRemoved.addListener(async (windowId) => {
     if (windowId === outlinerWindowId) {
@@ -618,7 +637,7 @@ export async function reconcileTabs(options: ReconcileOptions = {}) {
     const parentWindow = parent && containingWindow(parent, nodeMap);
     const keepParent = parent?.type === "tab" && parent.status === "open"
       ? parent.browserWindowId === windowId
-      : parentWindow?.id === window.id || (parent?.type === "group" && !parentWindow);
+      : parentWindow?.id === window.id || (parent !== undefined && parent.type !== "workspace" && !parentWindow);
     if (!keepParent) {
       node.parentId = window.id;
       delete node.openerTabNodeId;
@@ -627,7 +646,7 @@ export async function reconcileTabs(options: ReconcileOptions = {}) {
 
   const reconciledWindowIdSet = new Set(reconciledWindowIds);
   for (const node of existingNodes) {
-    if (node.type !== 'window' || reconciledWindowIdSet.has(node.id)
+    if (node.type !== 'window' || node.keepEmpty || reconciledWindowIdSet.has(node.id)
         || (node.status === 'open' && incompleteWindowIds.has(node.browserWindowId))) continue;
 
     const hasValidChildren = (node.childIds || []).some((childId) => {

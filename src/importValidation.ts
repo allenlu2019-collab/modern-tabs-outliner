@@ -37,7 +37,7 @@ export function validateBackupData(data: any): ValidationResult {
   }
 
   // 2. Validate basic node properties
-  const validNodeTypes = ["workspace", "window", "tab", "group", "separator"];
+  const validNodeTypes = ["workspace", "window", "tab", "group", "note", "separator"];
   const nodeMap = new Map<string, any>();
 
   nodes.forEach((node: any, index: number) => {
