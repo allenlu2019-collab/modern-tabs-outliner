@@ -201,6 +201,9 @@ test('reconciling an outliner popup while it loads leaves no saved window behind
       await chrome.tabs.update(tabId, { url: chrome.runtime.getURL('index.html') });
     }, popup.tabs![0].id!);
     await reconcile();
+    expect(await readOutline(outliner)).toContainEqual(expect.objectContaining({
+      type: 'window', status: 'open', browserWindowId: popup.id, transient: true,
+    }));
     await outliner.evaluate(async windowId => { await chrome.windows.remove(windowId); }, popup.id!);
     await reconcile();
 

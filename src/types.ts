@@ -11,6 +11,7 @@ export interface BaseNode {
   customTitle?: boolean;
   saveOnClose?: boolean;
   userSaved?: boolean;
+  transient?: boolean;
   keepEmpty?: boolean;
   createdAt: number;
   updatedAt: number;

@@ -249,3 +249,16 @@ test('previews a real Tabs Outliner export and restores the pre-import snapshot'
   await expect(page.getByText('Imported from Tabs Outliner', { exact: true })).toHaveCount(0);
   await expect(page.getByText('NEW GROUP')).toBeVisible();
 });
+
+test('defaults to dark on a light system and remembers the appearance setting', async ({ page }) => {
+  await page.emulateMedia({ colorScheme: 'light' });
+  await page.goto('/');
+  await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(15, 23, 42)');
+  await page.getByRole('button', { name: 'Backup & Restore' }).click();
+  await page.getByLabel('Appearance').selectOption('system');
+  await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(248, 250, 252)');
+  await page.reload();
+  await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(248, 250, 252)');
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(15, 23, 42)');
+});

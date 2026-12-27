@@ -38,7 +38,7 @@ describe('Browser state reconciliation', () => {
     vi.mocked(storage.getAllNodes).mockResolvedValue([root([])]);
   });
 
-  it('excludes the outliner popup after a service worker restart', async () => {
+  it('lists the outliner popup as transient after a service worker restart', async () => {
     vi.mocked(chrome.windows.getAll).mockResolvedValue([
       {
         id: 42,
@@ -57,8 +57,8 @@ describe('Browser state reconciliation', () => {
     const savedNodes = vi.mocked(storage.commitOutlineChanges).mock.calls.flatMap(([, nodes]) => nodes);
     expect(savedNodes).toContainEqual(expect.objectContaining({ type: 'window', browserWindowId: 100 }));
     expect(savedNodes).toContainEqual(expect.objectContaining({ type: 'tab', browserTabId: 10 }));
-    expect(savedNodes).not.toContainEqual(expect.objectContaining({ browserWindowId: 42 }));
-    expect(savedNodes).not.toContainEqual(expect.objectContaining({ browserTabId: 7 }));
+    expect(savedNodes).toContainEqual(expect.objectContaining({ type: 'window', browserWindowId: 42, transient: true }));
+    expect(savedNodes).toContainEqual(expect.objectContaining({ type: 'tab', browserTabId: 7, transient: true }));
   });
 
   it('removes a normally closed last tab and its empty window in the same pass', async () => {
@@ -513,7 +513,7 @@ describe('Browser state reconciliation', () => {
     },
   );
 
-  it('drops an already tracked placeholder when Chrome reports the pending outliner URL', async () => {
+  it('marks a tracked placeholder transient when Chrome reports the pending outliner URL', async () => {
     const known = windowNode('popup', 42, ['placeholder']);
     const placeholder = { ...openTab('placeholder', 7, 'popup'), browserWindowId: 42, url: 'about:blank' };
     vi.mocked(storage.getAllNodes).mockResolvedValue([root([known.id]), known, placeholder]);
@@ -525,7 +525,9 @@ describe('Browser state reconciliation', () => {
 
     await reconcileTabs();
 
-    expect(removedIds()).toEqual(['placeholder', 'popup']);
+    const updates = vi.mocked(storage.commitOutlineChanges).mock.calls[0][1];
+    expect(updates).toContainEqual(expect.objectContaining({ id: 'placeholder', transient: true }));
+    expect(updates).toContainEqual(expect.objectContaining({ id: 'popup', transient: true }));
   });
 
   it('cleans up a saved outliner-only window without removing a legitimate saved blank tab', async () => {
@@ -566,7 +568,7 @@ describe('Browser state reconciliation', () => {
       expect.arrayContaining([expect.objectContaining({ id: 'root', childIds: ['intentional', 'website'] })]), expect.any(Set));
   });
 
-  it('keeps the original outliner utility popup out of the live tree', async () => {
+  it('shows the original outliner utility popup only while it is live', async () => {
     vi.mocked(chrome.windows.getAll).mockResolvedValue([{
       id: 42, type: 'popup', tabs: [browserTab(10, 0, {
         url: 'chrome-extension://eggkanocgddhmamlbiijnphhppkpkmkl/activesessionview.html',
@@ -575,6 +577,52 @@ describe('Browser state reconciliation', () => {
 
     await reconcileTabs();
 
-    expect(storage.commitOutlineChanges).not.toHaveBeenCalled();
+    const updates = vi.mocked(storage.commitOutlineChanges).mock.calls[0][1];
+    expect(updates).toContainEqual(expect.objectContaining({ browserWindowId: 42, transient: true, status: 'open' }));
+  });
+
+  it('removes unmarked saved copies beside live tabs while protecting explicit saves and other URLs', async () => {
+    const main = windowNode('main', 100, ['live', 'duplicate', 'kept', 'different']);
+    const live = { ...openTab('live', 10, main.id), url: 'https://example.com/' } as BaseNode;
+    const duplicate = { ...live, id: 'duplicate', status: 'saved', browserTabId: undefined } as BaseNode;
+    vi.mocked(storage.getAllNodes).mockResolvedValue([
+      root([main.id]), main, live, duplicate, { ...duplicate, id: 'kept', userSaved: true },
+      { ...duplicate, id: 'different', url: 'https://example.com/other' },
+    ]);
+    vi.mocked(chrome.windows.getAll).mockResolvedValue([{
+      id: 100, tabs: [browserTab(10, 0, { url: live.url })],
+    } as chrome.windows.Window]);
+
+    await reconcileTabs();
+
+    expect(removedIds()).toEqual(['duplicate']);
+    const updates = vi.mocked(storage.commitOutlineChanges).mock.calls[0][1];
+    expect(updates).toContainEqual(expect.objectContaining({ id: 'main', childIds: ['live', 'kept', 'different'] }));
+  });
+
+  it('shows thirteen browsing tabs and both outliner popups from the reported session shape', async () => {
+    const urls = Array.from({ length: 13 }, (_, index) => 'https://example.com/tab/' + index);
+    const live = urls.map((url, i) => ({ ...openTab('live-' + i, i + 10, 'main'), url }));
+    const copies = live.slice(0, 4).map((node, i): BaseNode => ({
+      ...node, id: 'legacy-' + i, status: 'saved', browserTabId: undefined, browserWindowId: undefined,
+    }));
+    vi.mocked(storage.getAllNodes).mockResolvedValue([
+      root(['main']), windowNode('main', 100, [...live, ...copies].map(node => node.id)), ...live, ...copies,
+    ]);
+    vi.mocked(chrome.windows.getAll).mockResolvedValue([
+      { id: 100, type: 'normal', tabs: urls.map((url, index) => browserTab(index + 10, index, { url })) },
+      { id: 200, type: 'popup', tabs: [browserTab(30, 0, { url: 'chrome-extension://modern-outliner/index.html' })] },
+      { id: 300, type: 'popup', tabs: [browserTab(31, 0, {
+        url: 'chrome-extension://eggkanocgddhmamlbiijnphhppkpkmkl/activesessionview.html',
+      })] },
+    ] as chrome.windows.Window[]);
+
+    await reconcileTabs();
+
+    const updates = vi.mocked(storage.commitOutlineChanges).mock.calls[0][1];
+    expect(updates.find(node => node.id === 'root')?.childIds).toHaveLength(3);
+    expect(updates.find(node => node.id === 'main')?.childIds).toEqual(live.map(node => node.id));
+    expect(updates.filter(node => node.type === 'window' && node.transient)).toHaveLength(2);
+    expect(removedIds()).toEqual(copies.map(node => node.id));
   });
 });

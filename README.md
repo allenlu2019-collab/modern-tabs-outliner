@@ -51,6 +51,10 @@ npm run test:e2e
 `npm run build` creates `dist/`, builds self-contained `main.js` and
 `background.js` entry points, and verifies every referenced extension asset.
 
+For a distributable update, run `npm run release:build`. It increments the patch
+version in the package, lockfile, and Chrome manifest before building `dist/`.
+Use `npm run build` for a rebuild at the current version.
+
 ## Load the unpacked extension
 
 1. Run `npm run build`.
@@ -82,4 +86,4 @@ Chromium to verify that its Manifest V3 service worker registers.
 ## Repository notes
 
 `dist/`, Playwright reports, and test results are generated artifacts and are not
-committed. Build the extension locally on each machine that loads it.
+committed. A release build can be copied to another machine and loaded from its local dist directory.

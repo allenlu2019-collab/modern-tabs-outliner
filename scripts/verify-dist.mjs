@@ -5,6 +5,11 @@ const distDir = resolve('dist');
 const indexHtml = await readFile(resolve(distDir, 'index.html'), 'utf8');
 const manifest = JSON.parse(await readFile(resolve(distDir, 'manifest.json'), 'utf8'));
 
+const { version } = JSON.parse(await readFile(resolve('package.json'), 'utf8'));
+if (manifest.version !== version) {
+  throw new Error(`Extension version ${manifest.version} does not match package version ${version}`);
+}
+
 const referencedFiles = [
   manifest.background?.service_worker,
   ...Array.from(indexHtml.matchAll(/(?:src|href)="\/([^"]+)"/g), (match) => match[1]),

@@ -127,7 +127,7 @@ async function closeAndSave(nodeId: string, includeDescendants = false, stopAtWi
   if (!root) return;
 
   const tabs = (root.type === "tab" && !includeDescendants ? [root] : branchTabs(root, nodes, stopAtWindows))
-    .filter(node => node.status === "open" && node.browserTabId !== undefined);
+    .filter(node => node.status === "open" && !node.transient && node.browserTabId !== undefined);
   if (!tabs.length) return;
 
   // Record intent before calling Chrome so it survives a worker restart.
@@ -249,7 +249,7 @@ async function moveOutlineNode(nodeId: string, targetId: string, draggingDown: b
   const nodes = new Map(outline.map(node => [node.id, node]));
   const node = nodes.get(nodeId);
   const target = nodes.get(targetId);
-  if (!node || !target || node.type === "workspace") return;
+  if (!node || !target || node.transient || target.transient || node.type === "workspace") return;
 
   const into = target.type === "group" || (target.type === "window" && node.type !== "window");
   const parent = nodes.get((into ? target.id : target.parentId) ?? "root");
@@ -427,32 +427,28 @@ export async function reconcileTabs(options: ReconcileOptions = {}) {
   );
 
   const outlinerUrl = chrome.runtime.getURL('index.html');
-  const utilityTabs = new Map<number, number | undefined>();
+  const utilityTabs = new Map<number, { windowId: number | undefined; url: string }>();
+  const utilityWindows = new Set<number | undefined>();
   const windows = browserWindows.flatMap(window => {
     const browserTabs = window.tabs ?? [];
-    const tabs = browserTabs.filter(tab => {
-      const isUtilityPage = isOutlinerTab(tab, outlinerUrl)
-        || isOriginalOutlinerPage(tab.url) || isOriginalOutlinerPage(tab.pendingUrl);
-      if (!isUtilityPage) return true;
-      if (tab.id !== undefined) utilityTabs.set(tab.id, window.id);
+    const regularTabs = browserTabs.filter(tab => {
+      const url = [tab.pendingUrl, tab.url].find(url => isOutlinerUrl(url, outlinerUrl) || isOriginalOutlinerPage(url));
+      if (!url) return true;
+      if (tab.id !== undefined) utilityTabs.set(tab.id, { windowId: window.id, url });
       return false;
     });
-
-    // During an update, a popup can temporarily report only blank or error pages.
-    // Wait for a committed or pending destination before making it an outline window.
-    const unresolvedPopup = window.type === 'popup' && tabs.length > 0
-      && tabs.every(tab => isPopupPlaceholder(tab.url) && isPopupPlaceholder(tab.pendingUrl));
-    if (unresolvedPopup) {
+    const popup = window.type === 'popup';
+    const unresolved = regularTabs.every(tab => isPopupPlaceholder(tab.url) && isPopupPlaceholder(tab.pendingUrl));
+    if (popup && unresolved && regularTabs.length < browserTabs.length) {
+      utilityWindows.add(window.id);
+      if (browserTabs.some(tab => isOutlinerTab(tab, outlinerUrl))) outlinerWindowId = window.id ?? null;
+      return [{ ...window, tabs: browserTabs.filter(tab => tab.id !== undefined && utilityTabs.has(tab.id)) }];
+    }
+    if (popup && unresolved && regularTabs.length) {
       incompleteWindowIds.add(window.id);
       return [];
     }
-    if (tabs.length === 0) {
-      if (window.type === 'popup' && browserTabs.some(tab => isOutlinerTab(tab, outlinerUrl))) {
-        outlinerWindowId = window.id ?? null;
-      }
-      return [];
-    }
-    return tabs.length === browserTabs.length ? [window] : [{ ...window, tabs }];
+    return regularTabs.length ? [{ ...window, tabs: regularTabs }] : [];
   });
 
   const nodesToSave: BaseNode[] = [];
@@ -471,14 +467,15 @@ export async function reconcileTabs(options: ReconcileOptions = {}) {
   for (const node of existingNodes) {
     if (node.type !== "tab" || node.customTitle || node.color || node.tags?.length || node.childIds?.length) continue;
     const isTrackedOutlinerTab = node.status === "open" && node.browserTabId !== undefined
-      && utilityTabs.has(node.browserTabId) && utilityTabs.get(node.browserTabId) === node.browserWindowId;
+      && utilityTabs.has(node.browserTabId) && utilityTabs.get(node.browserTabId)?.windowId === node.browserWindowId;
+    if (isTrackedOutlinerTab && utilityWindows.has(node.browserWindowId)) continue;
     const parent = nodeMap.get(node.parentId ?? "");
     const isEmptySavedWindow = node.status === "saved" && !node.userSaved && !node.pinned
       && /^chrome:\/\/newtab\/?$/.test(node.url ?? "")
       && parent?.type === "window" && parent.status === "saved" && parent.title === "Window"
       && !parent.customTitle && !parent.color && !parent.tags?.length && !parent.keepEmpty
       && parent.childIds.length === 1 && parent.childIds[0] === node.id;
-    if (isOutlinerUrl(node.url, outlinerUrl) || isOriginalOutlinerPage(node.url)
+    if (node.transient || isOutlinerUrl(node.url, outlinerUrl) || isOriginalOutlinerPage(node.url)
         || (isTrackedOutlinerTab && isPopupPlaceholder(node.url)) || isEmptySavedWindow) {
       nodesToRemove.add(node.id);
     }
@@ -589,6 +586,10 @@ export async function reconcileTabs(options: ReconcileOptions = {}) {
     if (node.status !== "open" || node.type !== "window" || linkedWindows.has(node.id) || incompleteWindowIds.has(node.browserWindowId)) {
       continue;
     }
+    if (node.transient) {
+      nodesToRemove.add(node.id);
+      continue;
+    }
     node.status = "saved";
     delete node.browserWindowId;
     nodesToSave.push(node);
@@ -618,6 +619,8 @@ export async function reconcileTabs(options: ReconcileOptions = {}) {
       winNode.updatedAt = now;
       if (!winNode.childIds) winNode.childIds = [];
     }
+    winNode.transient = utilityWindows.has(w.id) || undefined;
+    if (winNode.transient && !winNode.customTitle) winNode.title = "Window (popup)";
     reconciledWindowIds.push(winNode.id);
     winByBrowserId.set(w.id, winNode);
     nodeMap.set(winNode.id, winNode);
@@ -663,6 +666,9 @@ export async function reconcileTabs(options: ReconcileOptions = {}) {
         tabNode.browserWindowId = w.id;
 
       }
+      const utility = t.id === undefined ? undefined : utilityTabs.get(t.id);
+      tabNode.transient = utility ? true : undefined;
+      if (utility) tabNode.url = utility.url;
       nodesToSave.push(tabNode);
     }
 
@@ -805,6 +811,27 @@ export async function reconcileTabs(options: ReconcileOptions = {}) {
     for (const changed of orderWindowTree(node, window.tabs ?? [], allWorkingNodes, tabByBrowserId, newTabIds)) {
       uniqueNodesToSave.set(changed.id, changed);
     }
+  }
+
+  // Older reconciliations could leave an unmarked saved copy beside the
+  // reattached live tab. Exact URL, title, and sibling matches protect separate branches.
+  for (const windowId of reconciledWindowIds) {
+    const window = allWorkingNodes.get(windowId);
+    if (!window || window.keepEmpty || window.transient) continue;
+    const liveTabsByUrlAndTitle = new Set(window.childIds.map(id => allWorkingNodes.get(id))
+      .filter(node => node?.type === 'tab' && node.status === 'open')
+      .map(node => JSON.stringify([node?.url, node?.title])));
+    const duplicates = window.childIds.filter(id => {
+      const tab = allWorkingNodes.get(id);
+      return tab?.type === 'tab' && tab.status === 'saved' && !!tab.url
+        && liveTabsByUrlAndTitle.has(JSON.stringify([tab.url, tab.title]))
+        && !tab.userSaved && !tab.customTitle && !tab.tags?.length && !tab.color && !tab.pinned
+        && !tab.childIds.length;
+    });
+    if (!duplicates.length) continue;
+    for (const id of duplicates) nodesToRemove.add(id);
+    window.childIds = window.childIds.filter(id => !nodesToRemove.has(id));
+    uniqueNodesToSave.set(window.id, window);
   }
 
   const changed = Array.from(uniqueNodesToSave.values()).filter(node => !nodesToRemove.has(node.id));

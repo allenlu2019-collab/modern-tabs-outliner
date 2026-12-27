@@ -93,6 +93,7 @@ const NodeItem = ({ node, isDragActive, forceExpand }: { node: TreeNode; isDragA
     isDragging
   } = useSortable({ 
     id: node.id,
+    disabled: node.transient,
     data: { node }
   });
 
@@ -250,7 +251,7 @@ const NodeItem = ({ node, isDragActive, forceExpand }: { node: TreeNode; isDragA
                   if (e.key === 'Escape') {
                     e.stopPropagation();
                     setIsEditing(false);
-                    setEditTitle(node.title || '');
+                setEditTitle(node.title || '');
                   }
                 }}
                 style={{ background: 'transparent', color: 'inherit', border: '1px solid #555', borderRadius: '4px', padding: '2px 4px', fontSize: 'inherit', outline: 'none' }}
@@ -259,32 +260,35 @@ const NodeItem = ({ node, isDragActive, forceExpand }: { node: TreeNode; isDragA
           ) : (
             <span
               className="group-title"
-              onClick={(e) => { 
-                e.stopPropagation(); 
+              onClick={(e) => {
+                if (node.transient) return;
+                e.stopPropagation();
                 setEditTitle(node.title || '');
                 setIsEditing(true); 
               }}
-              title="Click to rename"
+              title={node.transient ? undefined : "Click to rename"}
             >
               {node.title} {node.status && node.status !== 'open' && <span className="status-badge">[{node.status}]</span>}
               {displayCollapsed && node.children && <span className="child-count">({node.children.length})</span>}
             </span>
           )}
-          <div className="node-actions group-actions">
-            {/* Show Close button if branch has ANY open tabs recursively */}
-            {(() => {
-              const hasOpenTabs = (n: TreeNode & { status?: string }): boolean => {
-                if (n.type === 'tab' && n.status === 'open') return true;
-                return !!(n.children && n.children.some(child => hasOpenTabs(child)));
-              };
-              if (hasOpenTabs(node)) {
-                return <button className="btn-icon" onClick={closeBranch} title={`Close all in ${node.type}`} aria-label={`Close all in ${node.type}`}>⨯</button>;
-              } else {
-                return <button className="btn-icon" onClick={restoreBranch} title={`Restore all in ${node.type}`} aria-label={`Restore all in ${node.type}`}>↻</button>;
-              }
-            })()}
-            <button className="btn-icon" onClick={node.type === 'window' ? removeWindowNodeBtn : removeNodeBtn} title="Remove" aria-label="Remove">🗑️</button>
-          </div>
+          {!node.transient && (
+            <div className="node-actions group-actions">
+              {/* Show Close button if branch has ANY open tabs recursively */}
+              {(() => {
+                const hasOpenTabs = (n: TreeNode & { status?: string }): boolean => {
+                  if (n.type === 'tab' && n.status === 'open') return true;
+                  return !!(n.children && n.children.some(child => hasOpenTabs(child)));
+                };
+                if (hasOpenTabs(node)) {
+                  return <button className="btn-icon" onClick={closeBranch} title={`Close all in ${node.type}`} aria-label={`Close all in ${node.type}`}>⨯</button>;
+                } else {
+                  return <button className="btn-icon" onClick={restoreBranch} title={`Restore all in ${node.type}`} aria-label={`Restore all in ${node.type}`}>↻</button>;
+                }
+              })()}
+              <button className="btn-icon" onClick={node.type === 'window' ? removeWindowNodeBtn : removeNodeBtn} title="Remove" aria-label="Remove">🗑️</button>
+            </div>
+          )}
         </div>
       ) : node.type === 'note' || node.type === 'separator' ? (
         <div className="node-content">
@@ -305,12 +309,14 @@ const NodeItem = ({ node, isDragActive, forceExpand }: { node: TreeNode; isDragA
           {branchControl}
           <TabIcon url={node.url} favIconUrl={node.favIconUrl} />
           <div className={`node-title ${node.active ? 'active-tab' : ''}`} title={node.title}>{node.title}</div>
-          <div className="node-actions">
-            {node.status === 'open' && (
-              <button className="btn-icon" onClick={closeTab} title="Close Tab" aria-label="Close Tab">⨯</button>
-            )}
-            <button className="btn-icon" onClick={removeNodeBtn} title="Remove Node" aria-label="Remove Node">🗑️</button>
-          </div>
+          {!node.transient && (
+            <div className="node-actions">
+              {node.status === 'open' && (
+                <button className="btn-icon" onClick={closeTab} title="Close Tab" aria-label="Close Tab">⨯</button>
+              )}
+              <button className="btn-icon" onClick={removeNodeBtn} title="Remove Node" aria-label="Remove Node">🗑️</button>
+            </div>
+          )}
         </div>
       )}
 
@@ -325,7 +331,28 @@ const NodeItem = ({ node, isDragActive, forceExpand }: { node: TreeNode; isDragA
   );
 };
 
+type Appearance = "dark" | "light" | "system";
+
 function App() {
+  const [appearance, setAppearance] = useState<Appearance>(() => {
+    const saved = localStorage.getItem("appearance");
+    return saved === "light" || saved === "system" ? saved : "dark";
+  });
+
+  useEffect(() => {
+    localStorage.setItem("appearance", appearance);
+    if (appearance !== "system") {
+      document.documentElement.dataset.theme = appearance;
+      return;
+    }
+    const system = window.matchMedia("(prefers-color-scheme: dark)");
+    const apply = () => {
+      document.documentElement.dataset.theme = system.matches ? "dark" : "light";
+    };
+    apply();
+    system.addEventListener("change", apply);
+    return () => system.removeEventListener("change", apply);
+  }, [appearance]);
   const [treeData, setTreeData] = useState<TreeNode[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
@@ -853,6 +880,15 @@ function App() {
                 await createSnapshot();
                 loadSnapshots();
               }}>Save Current State</button>
+
+              <label className="appearance-select">
+                Appearance
+                <select value={appearance} onChange={event => setAppearance(event.target.value as Appearance)}>
+                  <option value="dark">Dark</option>
+                  <option value="light">Light</option>
+                  <option value="system">System</option>
+                </select>
+              </label>
 
               <div className="backup-section-title">Local File Sync</div>
               <div className="file-sync-buttons">

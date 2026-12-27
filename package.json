@@ -1,11 +1,13 @@
 {
   "name": "modern-outliner",
   "private": true,
-  "version": "1.0.17",
+  "version": "1.0.18",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build && vite build --config vite.background.config.ts && node scripts/verify-dist.mjs",
+    "release:build": "npm version patch --no-git-tag-version && npm run build",
+    "version": "node scripts/sync-manifest-version.mjs",
     "lint": "eslint .",
     "preview": "vite preview",
     "test": "vitest run",
