@@ -40,8 +40,20 @@ const timeAgo = (timestamp: number) => {
   return rtf.format(-diffMinutes, 'minute');
 };
 
+function canLoadFavicon(value: string): boolean {
+  try {
+    const url = new URL(value, window.location.href);
+    if (url.protocol === 'chrome-extension:') {
+      return window.location.protocol === url.protocol && window.location.host === url.host;
+    }
+    return !['chrome:', 'chrome-untrusted:', 'devtools:', 'moz-extension:', 'edge:'].includes(url.protocol);
+  } catch {
+    return false;
+  }
+}
+
 const TabIcon = ({ url, favIconUrl }: { url?: string; favIconUrl?: string }) => {
-  const [error, setError] = useState(false);
+  const [failedIcon, setFailedIcon] = useState<string>();
   const getDomain = (u?: string) => {
     try {
       return u ? new URL(u).hostname : '';
@@ -50,7 +62,7 @@ const TabIcon = ({ url, favIconUrl }: { url?: string; favIconUrl?: string }) => 
     }
   };
 
-  if (!favIconUrl || error) {
+  if (!favIconUrl || failedIcon === favIconUrl || !canLoadFavicon(favIconUrl)) {
     return <div className="tab-icon-fallback">📄</div>;
   }
 
@@ -58,7 +70,7 @@ const TabIcon = ({ url, favIconUrl }: { url?: string; favIconUrl?: string }) => 
     <img 
       src={favIconUrl} 
       className="tab-icon" 
-      onError={() => setError(true)} 
+      onError={() => setFailedIcon(favIconUrl)}
       alt={getDomain(url)}
       loading="lazy"
     />

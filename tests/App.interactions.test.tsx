@@ -77,6 +77,23 @@ describe('App React Component System Integration', () => {
     mockNodes.push(...INITIAL_NODES);
   });
 
+
+  it.each([
+    ['chrome-extension://eggkanocgddhmamlbiijnphhppkpkmkl/backup/backupview/static/img/favicon.png', false],
+    ['https://test.com/favicon.ico', true],
+  ])('only renders accessible favicon URLs (%s)', async (favIconUrl, visible) => {
+    mockNodes[2] = { ...mockNodes[2], ...{ favIconUrl } };
+    const { container } = render(<App />);
+    await screen.findByText('Hanging Test Tab');
+
+    const icon = container.querySelector('.tab-icon');
+    if (visible) {
+      expect(icon).toHaveAttribute('src', favIconUrl);
+    } else {
+      expect(icon).toBeNull();
+      expect(container.querySelector('.tab-icon-fallback')).toBeInTheDocument();
+    }
+  });
   it('requests close-and-save through the background worker', async () => {
     render(<App />);
     await screen.findByText('Hanging Test Tab');

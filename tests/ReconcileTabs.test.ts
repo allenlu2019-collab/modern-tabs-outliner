@@ -625,4 +625,26 @@ describe('Browser state reconciliation', () => {
     expect(updates.filter(node => node.type === 'window' && node.transient)).toHaveLength(2);
     expect(removedIds()).toEqual(copies.map(node => node.id));
   });
+
+  it('keeps one Modern Outliner popup during reload and drops stale blank popup rows', async () => {
+    const stale = { ...windowNode('stale', 400, []), transient: true };
+    const url = 'chrome-extension://modern-outliner/index.html';
+    vi.mocked(storage.getAllNodes).mockResolvedValue([root([stale.id]), stale]);
+    vi.mocked(chrome.windows.getAll).mockResolvedValue([
+      { id: 100, type: 'popup', focused: false, tabs: [browserTab(10, 0, { url })] },
+      { id: 200, type: 'popup', focused: true, tabs: [browserTab(11, 0, { url })] },
+      { id: 300, type: 'popup', tabs: [browserTab(12, 0, { url }), browserTab(13, 1)] },
+      { id: 400, type: 'popup', tabs: [] },
+      { id: 500, type: 'popup', tabs: [browserTab(14, 0, {
+        url: 'chrome-extension://eggkanocgddhmamlbiijnphhppkpkmkl/activesessionview.html',
+      })] },
+    ] as chrome.windows.Window[]);
+
+    await reconcileTabs();
+
+    expect(chrome.windows.remove).toHaveBeenCalledExactlyOnceWith(100);
+    expect(removedIds()).toContain(stale.id);
+    const updates = vi.mocked(storage.commitOutlineChanges).mock.calls[0][1];
+    expect(updates.filter(node => node.type === 'window').map(node => node.browserWindowId)).toEqual([200, 300, 500]);
+  });
 });

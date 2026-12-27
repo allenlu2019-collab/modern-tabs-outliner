@@ -377,7 +377,7 @@ export function initializeBackground() {
     enqueueBackground(() => handleMessage(msg));
   });
 
-  chrome.action.onClicked.addListener(openOutlinerWindow);
+  chrome.action.onClicked.addListener(() => enqueueBackground(openOutlinerWindow));
   chrome.commands?.onCommand.addListener(command => {
     if (command === "open-outliner") enqueueBackground(openOutlinerWindow);
   });
@@ -427,9 +427,21 @@ export async function reconcileTabs(options: ReconcileOptions = {}) {
   );
 
   const outlinerUrl = chrome.runtime.getURL('index.html');
+  // Chrome may momentarily keep an old outliner popup beside its replacement
+  // during an extension reload. Match only dedicated Modern Outliner windows.
+  const ownedPopups = browserWindows.filter(window => window.id !== undefined && window.type === "popup"
+    && window.tabs?.length && window.tabs.every(tab => isOutlinerTab(tab, outlinerUrl)));
+  const primaryPopup = ownedPopups.find(window => window.focused)
+    ?? ownedPopups.find(window => window.id === outlinerWindowId)
+    ?? ownedPopups[0];
+  if (primaryPopup) outlinerWindowId = primaryPopup.id ?? null;
+  const duplicatePopupIds = new Set(ownedPopups.filter(window => window !== primaryPopup).map(window => window.id));
+  await Promise.allSettled(Array.from(duplicatePopupIds, id => chrome.windows.remove(id!)));
+
   const utilityTabs = new Map<number, { windowId: number | undefined; url: string }>();
   const utilityWindows = new Set<number | undefined>();
   const windows = browserWindows.flatMap(window => {
+    if (duplicatePopupIds.has(window.id)) return [];
     const browserTabs = window.tabs ?? [];
     const regularTabs = browserTabs.filter(tab => {
       const url = [tab.pendingUrl, tab.url].find(url => isOutlinerUrl(url, outlinerUrl) || isOriginalOutlinerPage(url));
@@ -441,7 +453,6 @@ export async function reconcileTabs(options: ReconcileOptions = {}) {
     const unresolved = regularTabs.every(tab => isPopupPlaceholder(tab.url) && isPopupPlaceholder(tab.pendingUrl));
     if (popup && unresolved && regularTabs.length < browserTabs.length) {
       utilityWindows.add(window.id);
-      if (browserTabs.some(tab => isOutlinerTab(tab, outlinerUrl))) outlinerWindowId = window.id ?? null;
       return [{ ...window, tabs: browserTabs.filter(tab => tab.id !== undefined && utilityTabs.has(tab.id)) }];
     }
     if (popup && unresolved && regularTabs.length) {
@@ -464,7 +475,12 @@ export async function reconcileTabs(options: ReconcileOptions = {}) {
   const expectedOutline = JSON.stringify(existingNodes);
   const nodeMap = new Map(existingNodes.map(n => [n.id, n]));
 
+  const listedWindowIds = new Set(windows.map(window => window.id));
   for (const node of existingNodes) {
+    if (node.type === "window" && node.transient && !listedWindowIds.has(node.browserWindowId)) {
+      nodesToRemove.add(node.id);
+      continue;
+    }
     if (node.type !== "tab" || node.customTitle || node.color || node.tags?.length || node.childIds?.length) continue;
     const isTrackedOutlinerTab = node.status === "open" && node.browserTabId !== undefined
       && utilityTabs.has(node.browserTabId) && utilityTabs.get(node.browserTabId)?.windowId === node.browserWindowId;
@@ -583,7 +599,8 @@ export async function reconcileTabs(options: ReconcileOptions = {}) {
   }
 
   for (const node of existingNodes) {
-    if (node.status !== "open" || node.type !== "window" || linkedWindows.has(node.id) || incompleteWindowIds.has(node.browserWindowId)) {
+    if (node.status !== "open" || node.type !== "window" || nodesToRemove.has(node.id)
+        || linkedWindows.has(node.id) || incompleteWindowIds.has(node.browserWindowId)) {
       continue;
     }
     if (node.transient) {

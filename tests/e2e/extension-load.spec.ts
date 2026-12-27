@@ -212,3 +212,38 @@ test('reconciling an outliner popup while it loads leaves no saved window behind
     await context.close();
   }
 });
+
+test('repeated outliner popup replacements leave one live popup and no saved rows', async () => {
+  const extensionPath = resolve('dist');
+  const context = await chromium.launchPersistentContext('', {
+    channel: 'chromium',
+    headless: true,
+    args: [`--disable-extensions-except=${extensionPath}`, `--load-extension=${extensionPath}`],
+  });
+
+  try {
+    const worker = context.serviceWorkers()[0] ?? await context.waitForEvent('serviceworker');
+    const controller = await context.newPage();
+    await controller.goto(worker.url().replace(/background\.js$/, 'index.html'));
+    const openPopup = () => controller.evaluate(async () => {
+      await chrome.windows.create({ type: 'popup', url: chrome.runtime.getURL('index.html') });
+    });
+    const popupCount = () => controller.evaluate(async () => {
+      const url = chrome.runtime.getURL('index.html');
+      const windows = await chrome.windows.getAll({ populate: true });
+      return windows.filter(window => window.type === 'popup' && window.tabs?.some(tab =>
+        tab.url === url || tab.pendingUrl === url)).length;
+    });
+
+    await openPopup();
+    for (let replacement = 0; replacement < 3; replacement++) {
+      await openPopup();
+      await expect.poll(popupCount).toBe(1);
+      await expect.poll(async () => (await readOutline(controller)).filter(node =>
+        node.type === 'window' && node.status === 'open' && node.transient).length).toBe(1);
+    }
+    expect((await readOutline(controller)).filter(node => node.type === 'window' && node.status === 'saved')).toEqual([]);
+  } finally {
+    await context.close();
+  }
+});
